@@ -238,7 +238,7 @@ post_body = {
 post = service.posts().insert(blogId=BLOG_ID, body=post_body, isDraft=False).execute()
 return post["url"]
 def run_daily_schedule():
-blogger_service = get_blogger_service()
+ blogger_service = get_blogger_service()
 df = pd.read_csv("products.csv")
 if "stage" not in df.columns:
 df["stage"] = 0
