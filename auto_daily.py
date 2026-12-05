@@ -228,7 +228,7 @@ Affiliate Disclosure: As an Amazon Associate, I earn from qualifying purchases a
     }
 
 category = council_data.get("category", "luxury_skincare").lower()
-main_label = label_map.get(category, "Luxury Skincare")
+main_label = label_map.get(category, "Luxury-Skincare")
 post_body = {
 "kind": "blogger#post",
 "title": title,
