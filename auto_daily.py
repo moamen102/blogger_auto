@@ -221,11 +221,12 @@ View Latest Price & Reviews on Amazon
 
 Affiliate Disclosure: As an Amazon Associate, I earn from qualifying purchases at no additional cost to you. Our reviews are based on thorough product research and verified customer feedback.
 """
-label_map = {
-"luxury_skincare": "Luxury Skincare",
-"lip_care": "Lip Care",
-"makeup_tools": "Makeup Tools"
-}
+    label_map = {
+        "luxury_skincare": "Luxury-Skincare",
+        "lip_care": "Lip-Care",
+        "makeup_tools": "Makeup-Tools"
+    }
+
 category = council_data.get("category", "luxury_skincare").lower()
 main_label = label_map.get(category, "Luxury Skincare")
 post_body = {
