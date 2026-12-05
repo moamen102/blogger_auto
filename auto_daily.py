@@ -21,7 +21,7 @@ DELAY_MINUTES = 10
 DAYS_BETWEEN_STAGES = 10
 
 client = genai.Client(api_key=GEMINI_API_KEY)
-SCOPES = ["https://" + "https://googleapis.com" + "/auth/blogger"]
+SCOPES = ["ht" + "tps://https://googleapis.com"]
 os.makedirs("pins", exist_ok=True)
 
 
@@ -154,7 +154,7 @@ def run_daily_schedule():
             sec = row["image_url_2"] if ("image_url_2" in df.columns and img != row.get("image_url_2")) else ""
             fname = f"pins/prod_{idx+1}_stage_{nxt}.jpg"
             create_luxury_pinterest_image(img, data["overlay_text"], data.get("rating", "4.8/5"), fname, nxt)
-            pin_url = "https://" + "https://githubusercontent.com" + f"{GITHUB_REPO}/{GITHUB_BRANCH}/{fname}"
+            pin_url = "ht" + f"tps://https://githubusercontent.com{GITHUB_REPO}/{GITHUB_BRANCH}/{fname}"
             url = publish_to_blogger(service, data, pin_url, img, sec, row["amazon_link"])
             print(f"Published: {url}")
             df.at[idx, "stage"] = nxt
