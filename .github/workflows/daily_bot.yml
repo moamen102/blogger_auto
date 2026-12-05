@@ -1,0 +1,40 @@
+name: Pinterest Council Auto Blogger
+
+on:
+  schedule:
+    # يعمل يومياً الساعة 01:00 UTC = 8:00 مساءً بتوقيت نيويورك (ذروة أمريكا)
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install google-genai requests pillow pandas google-api-python-client google-auth-oauthlib
+
+      - name: Run Council Auto Daily Script
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TOKEN_JSON: ${{ secrets.TOKEN_JSON }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: python auto_daily.py
+
+      - name: Commit updated products.csv and generated pins
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add products.csv pins/
+          git commit -m "Publish daily council articles and update stages" || exit 0
+          git push
