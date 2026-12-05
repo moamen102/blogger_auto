@@ -1,11 +1,14 @@
 import os
+import re
 import time
 import json
+import glob
+import math
 import requests
 import pandas as pd
 from datetime import datetime
 from io import BytesIO
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps
 from google import genai
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
@@ -25,22 +28,89 @@ SCOPES = json.loads(os.environ["TOKEN_JSON"])["scopes"]
 os.makedirs("pins", exist_ok=True)
 
 
-def get_font(size=58):
-    font_path = "Roboto-Bold.ttf"
-    if not os.path.exists(font_path):
-        url = "https://" + "https://github.com"
-        try:
-            r = requests.get(url, timeout=15)
-            with open(font_path, "wb") as f:
-                f.write(r.content)
-        except Exception:
-            return ImageFont.load_default()
+# ----------------------------------------------------------------------
+# الخطوط: Boldonse للعنوان الكبير، Poppins لباقي النصوص
+# يبحث تلقائيًا في كل مجلدات المشروع بالاسم، فلا يهم مكان الملف
+# ----------------------------------------------------------------------
+HEAD_PATTERNS = [
+    "**/Boldonse*.ttf",
+    "**/Poppins-ExtraBold.ttf",
+    "**/Poppins-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+]
+BODY_PATTERNS = [
+    "**/Poppins-Bold.ttf",
+    "**/Poppins-SemiBold.ttf",
+    "**/Poppins*.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+]
+_font_cache = {}
+_path_cache = {}
+
+
+def _find(kind):
+    if kind in _path_cache:
+        return _path_cache[kind]
+    pats = HEAD_PATTERNS if kind == "head" else BODY_PATTERNS
+    for pat in pats:
+        for p in sorted(glob.glob(pat, recursive=True)):
+            if os.path.isfile(p) and os.path.getsize(p) > 20000:
+                print(f"Font [{kind}] -> {p}")
+                _path_cache[kind] = p
+                return p
+    print(f"WARNING: no font found for [{kind}], using Pillow default")
+    _path_cache[kind] = None
+    return None
+
+
+def get_font(size=58, kind="body"):
+    key = (kind, size)
+    if key in _font_cache:
+        return _font_cache[key]
+    path = _find(kind)
     try:
-        return ImageFont.truetype(font_path, size)
+        font = ImageFont.truetype(path, size) if path else ImageFont.load_default(size=size)
     except Exception:
-        return ImageFont.load_default()
+        font = ImageFont.load_default(size=size)  # يتطلب Pillow >= 10.1
+    _font_cache[key] = font
+    return font
 
 
+def wrap_fit(draw, text, max_w, max_lines, start=100, min_size=40):
+    """يقسم النص لأسطر ويصغّر الخط تلقائيًا حتى يناسب العرض وعدد الأسطر."""
+    words = text.split()
+    lines = [text]
+    for size in range(start, min_size - 1, -4):
+        font = get_font(size, "head")
+        lines, cur = [], ""
+        for w in words:
+            test = f"{cur} {w}".strip()
+            if draw.textlength(test, font=font) <= max_w:
+                cur = test
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = w
+        lines.append(cur)
+        if len(lines) <= max_lines and all(draw.textlength(l, font=font) <= max_w for l in lines):
+            return lines, font, size
+    return lines, get_font(min_size, "head"), min_size
+
+
+def draw_star(draw, cx, cy, r, fill):
+    """نجمة مرسومة يدويًا لأن Poppins لا يحتوي رمز ★."""
+    pts = []
+    for i in range(10):
+        ang = math.pi / 2 + i * math.pi / 5
+        rad = r if i % 2 == 0 else r * 0.42
+        pts.append((cx + rad * math.cos(ang), cy - rad * math.sin(ang)))
+    draw.polygon(pts, fill=fill)
+
+
+# ----------------------------------------------------------------------
+# Blogger
+# ----------------------------------------------------------------------
 def get_blogger_service():
     creds = None
     token_env = os.environ.get("TOKEN_JSON", "").strip()
@@ -69,46 +139,108 @@ def run_council_and_generate_content(product_name, stage):
         "Simulate a closed-door war room council of 8 affiliate marketing experts before generating a blog post and Pinterest Pin.\n"
         f"Product: {product_name}\nPhase: {stage_focus[stage]}\n"
         "Council Roles: [Sam: Long-Tail Keyword 4-6 words], [Devil Advocate: Amazon compliance + 1 realistic con], "
-        "[Lazy US Customer: 3-second clarity], [Dr. Mark Vance: Pinterest OCR alignment], [Sarah: 4-5 word uppercase Pin hook], "
+        "[Lazy US Customer: 3-second clarity], [Dr. Mark Vance: Pinterest OCR alignment], [Sarah: 3-5 word uppercase Pin hook, punchy, no punctuation], "
         "[Emma & David: Quick Verdict + clean copy without hashtags], [Lucas: Amazon CTA].\n"
         "Return ONLY valid JSON with keys: council_summary, long_tail_keyword, pin_seo_title (max 88 chars), "
         "pin_seo_first_paragraph (NO hashtags, max 350 chars), quick_verdict_who, quick_verdict_pro, quick_verdict_con, "
-        "rating (e.g. 4.8/5), part1_html (h2,h3,p,ul,li), part2_html (h2,h3,p,ul,li,table), overlay_text (4-5 words CAPS), "
+        "rating (e.g. 4.8/5), part1_html (h2,h3,p,ul,li), part2_html (h2,h3,p,ul,li,table), overlay_text (3-5 words CAPS), "
         "category (strictly one: luxury_skincare, lip_care, makeup_tools)."
     )
     response = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
     clean_json = response.text.replace("```json", "").replace("```", "").strip()
     return json.loads(clean_json)
+
+
+# ----------------------------------------------------------------------
+# صورة Pinterest
+# ----------------------------------------------------------------------
 def create_luxury_pinterest_image(image_url, overlay_text, rating, output_path, stage):
     res = requests.get(image_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
     prod_img = Image.open(BytesIO(res.content)).convert("RGB")
+
     themes = {
-        1: {"bg": (22, 22, 26), "t1": (255, 255, 255), "t2": (218, 175, 95), "badge": "EXPERT SOLUTION", "btn": (218, 175, 95), "bt": (20, 20, 20), "bl": "SEE WHY IT WORKS"},
-        2: {"bg": (248, 243, 236), "t1": (30, 30, 35), "t2": (165, 45, 75), "badge": f"RATED {rating} BY USERS", "btn": (30, 30, 35), "bt": (255, 255, 255), "bl": "READ HONEST REVIEW"},
-        3: {"bg": (75, 20, 38), "t1": (255, 255, 255), "t2": (245, 210, 140), "badge": "LUXURY BUYING GUIDE", "btn": (245, 210, 140), "bt": (45, 10, 20), "bl": "COMPARE BEFORE BUYING"}
+        1: {"bg": (18, 18, 22), "bg2": (40, 36, 30), "t1": (255, 255, 255), "t2": (232, 190, 105),
+            "badge": "EXPERT SOLUTION", "btn": (232, 190, 105), "bt": (20, 20, 20),
+            "bl": "SEE WHY IT WORKS", "shadow": True},
+        2: {"bg": (250, 245, 238), "bg2": (236, 224, 212), "t1": (30, 30, 35), "t2": (165, 45, 75),
+            "badge": f"RATED {rating} BY USERS", "btn": (30, 30, 35), "bt": (255, 255, 255),
+            "bl": "READ HONEST REVIEW", "shadow": False},
+        3: {"bg": (75, 20, 38), "bg2": (110, 35, 58), "t1": (255, 255, 255), "t2": (245, 210, 140),
+            "badge": "LUXURY BUYING GUIDE", "btn": (245, 210, 140), "bt": (45, 10, 20),
+            "bl": "COMPARE BEFORE BUYING", "shadow": True},
     }
     t = themes.get(stage, themes[1])
-    canvas = Image.new("RGB", (1000, 1500), color=t["bg"])
+    W, H = 1000, 1500
+
+    # خلفية متدرجة
+    canvas = Image.new("RGB", (W, H), t["bg"])
+    grad = Image.linear_gradient("L").resize((W, H))
+    canvas = Image.composite(Image.new("RGB", (W, H), t["bg2"]), canvas,
+                             grad.point(lambda v: int(v * 0.8)))
     draw = ImageDraw.Draw(canvas)
-    draw.rectangle([28, 28, 972, 1472], outline=t["t2"], width=3)
-    draw.rectangle([280, 65, 720, 115], fill=t["t2"])
-    draw.text((500, 90), t["badge"], fill=t["bg"], font=get_font(30), anchor="mm")
-    words = overlay_text.upper().split()
-    mid = max(1, len(words) // 2)
-    draw.text((500, 185), " ".join(words[:mid]), fill=t["t1"], font=get_font(58), anchor="mm")
-    draw.text((500, 265), " ".join(words[mid:]), fill=t["t2"], font=get_font(58), anchor="mm")
-    draw.rounded_rectangle([90, 340, 910, 1250], radius=30, fill=(255, 255, 255))
-    prod_img.thumbnail((760, 760))
-    canvas.paste(prod_img, ((1000 - prod_img.width) // 2, 340 + (910 - prod_img.height) // 2))
-    draw.rounded_rectangle([180, 1310, 820, 1410], radius=15, fill=t["btn"])
-    draw.text((500, 1360), t["bl"], fill=t["bt"], font=get_font(40), anchor="mm")
-    canvas.save(output_path, quality=95)
+
+    # إطار رفيع
+    draw.rectangle([24, 24, W - 24, H - 24], outline=t["t2"], width=3)
+
+    # الشارة العلوية
+    bf = get_font(34, "body")
+    bw = int(draw.textlength(t["badge"], font=bf)) + 80
+    draw.rounded_rectangle([(W - bw) // 2, 65, (W + bw) // 2, 135], radius=35, fill=t["t2"])
+    draw.text((W // 2, 100), t["badge"], fill=t["bg"], font=bf, anchor="mm")
+
+    # العنوان الرئيسي (Boldonse): أسطر متعددة، آخر سطر بلون مميز
+    lines, hf, hs = wrap_fit(draw, overlay_text.upper(), max_w=840, max_lines=4, start=100, min_size=40)
+    line_h = int(hs * 1.45)
+    block_h = line_h * len(lines)
+    area_top, area_bot = 150, 510
+    y = area_top + (area_bot - area_top - block_h) // 2 + line_h // 2
+    for i, line in enumerate(lines):
+        color = t["t2"] if i == len(lines) - 1 else t["t1"]
+        if t["shadow"]:
+            draw.text((W // 2 + 3, y + 3), line, fill=(0, 0, 0), font=hf, anchor="mm")
+        draw.text((W // 2, y), line, fill=color, font=hf, anchor="mm")
+        y += line_h
+
+    # بطاقة المنتج مع ظل ناعم
+    cx0, cy0, cx1, cy1 = 70, 530, 930, 1270
+    shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle([cx0, cy0 + 14, cx1, cy1 + 14], radius=40, fill=(0, 0, 0, 150))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(22))
+    canvas.paste(shadow, (0, 0), shadow)
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle([cx0, cy0, cx1, cy1], radius=40, fill=(255, 255, 255))
+
+    # المنتج: يكبّر أو يصغّر ليملأ البطاقة
+    prod_img = ImageOps.contain(prod_img, (cx1 - cx0 - 60, cy1 - cy0 - 60), Image.LANCZOS)
+    canvas.paste(prod_img, (cx0 + (cx1 - cx0 - prod_img.width) // 2,
+                            cy0 + (cy1 - cy0 - prod_img.height) // 2))
+
+    # شارة التقييم (نجمة مرسومة)
+    rf = get_font(38, "body")
+    rtxt = str(rating)
+    tw = int(draw.textlength(rtxt, font=rf))
+    rw = tw + 110
+    draw.rounded_rectangle([cx1 - rw - 25, cy0 + 25, cx1 - 25, cy0 + 95], radius=35, fill=t["btn"])
+    draw_star(draw, cx1 - rw - 25 + 45, cy0 + 60, 20, t["bt"])
+    draw.text((cx1 - 25 - 30 - tw // 2, cy0 + 60), rtxt, fill=t["bt"], font=rf, anchor="mm")
+
+    # زر الدعوة للإجراء
+    draw.rounded_rectangle([140, 1320, 860, 1425], radius=52, fill=t["btn"])
+    draw.text((W // 2, 1372), t["bl"], fill=t["bt"], font=get_font(44, "body"), anchor="mm")
+
+    canvas.save(output_path, quality=95, optimize=True)
 
 
+# ----------------------------------------------------------------------
+# النشر
+# ----------------------------------------------------------------------
 def publish_to_blogger(service, data, pin_img, fallback_img, sec_img, link):
     hero = pin_img if pin_img else fallback_img
     kw = data.get("long_tail_keyword", "")
-    sec_html = f'<p style="text-align:center"><a href="{link}" rel="nofollow sponsored"><img src="{sec_img}" alt="{kw}" style="max-width:100%;border-radius:12px"/></a></p>' if pd.notna(sec_img) and str(sec_img).startswith("http") else ""
+    sec_html = (
+        f'<p style="text-align:center"><a href="{link}" rel="nofollow sponsored"><img src="{sec_img}" alt="{kw}" style="max-width:100%;border-radius:12px"/></a></p>'
+        if pd.notna(sec_img) and str(sec_img).startswith("http") else ""
+    )
     content = (
         f'<p style="font-size:17px;line-height:1.7">{data["pin_seo_first_paragraph"]}</p>'
         f'<p style="text-align:center"><a href="{link}" rel="nofollow sponsored"><img src="{hero}" alt="{kw}" style="max-width:450px;width:100%;border-radius:12px"/></a></p>'
@@ -124,7 +256,8 @@ def publish_to_blogger(service, data, pin_img, fallback_img, sec_img, link):
     )
     labels = {"luxury_skincare": "Luxury-Skincare", "lip_care": "Lip-Care", "makeup_tools": "Makeup-Tools"}
     lbl = labels.get(data.get("category", "luxury_skincare").lower(), "Luxury-Skincare")
-    body = {"kind": "blogger#post", "title": data["pin_seo_title"], "content": content, "labels": [lbl, "Luxury Beauty", "Amazon Finds"]}
+    body = {"kind": "blogger#post", "title": data["pin_seo_title"], "content": content,
+            "labels": [lbl, "Luxury Beauty", "Amazon Finds"]}
     return service.posts().insert(blogId=BLOG_ID, body=body, isDraft=False).execute()["url"]
 
 
@@ -150,7 +283,13 @@ def run_daily_schedule():
             data = run_council_and_generate_content(row["product_name"], nxt)
             print(f"Council: {data.get('council_summary', '')}")
             cols = ["image_url", "image_url_2", "image_url_3"]
-            img = next((str(row[cols[(nxt - 1 + i) % 3]]).strip() for i in range(3) if cols[(nxt - 1 + i) % 3] in df.columns and pd.notna(row[cols[(nxt - 1 + i) % 3]]) and str(row[cols[(nxt - 1 + i) % 3]]).startswith("http")), row["image_url"])
+            img = next(
+                (str(row[cols[(nxt - 1 + i) % 3]]).strip() for i in range(3)
+                 if cols[(nxt - 1 + i) % 3] in df.columns
+                 and pd.notna(row[cols[(nxt - 1 + i) % 3]])
+                 and str(row[cols[(nxt - 1 + i) % 3]]).startswith("http")),
+                row["image_url"],
+            )
             sec = row["image_url_2"] if ("image_url_2" in df.columns and img != row.get("image_url_2")) else ""
             fname = f"pins/prod_{idx+1}_stage_{nxt}.jpg"
             create_luxury_pinterest_image(img, data["overlay_text"], data.get("rating", "4.8/5"), fname, nxt)
