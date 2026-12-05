@@ -156,6 +156,8 @@ def run_daily_schedule():
             create_luxury_pinterest_image(img, data["overlay_text"], data.get("rating", "4.8/5"), fname, nxt)
             domain = ".".join(["raw", "githubusercontent", "com"])
             pin_url = f"https://{domain}/{GITHUB_REPO}/{GITHUB_BRANCH}/{fname}"
+            os.system(f'git config user.email "action@github.com" && git config user.name "Bot" && git add {fname} && git commit -m "Add pin image" && git push')
+            time.sleep(3)
             url = publish_to_blogger(service, data, pin_url, img, sec, row["amazon_link"])
             print(f"Published: {url}")
             df.at[idx, "stage"] = nxt
