@@ -248,7 +248,17 @@ def git_push(paths, message):
 # ملف المنتجات
 # ----------------------------------------------------------------------
 def load_products():
-    df = pd.read_csv("products.csv", dtype=str, keep_default_na=False)
+    df = None
+    for enc in ("utf-8-sig", "cp1252", "cp1256", "latin1"):
+        try:
+            df = pd.read_csv(
+                "products.csv", dtype=str, keep_default_na=False, encoding=enc
+            )
+            break
+        except UnicodeDecodeError:
+            continue
+    if df is None:
+        raise RuntimeError("cannot decode products.csv")
     for c in PRODUCT_COLS:
         if c not in df.columns:
             df[c] = ""
