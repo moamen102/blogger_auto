@@ -1,12 +1,8 @@
-Python 3.12 (rembg 2.0.89 يدعم 3.11 حتى 3.13 فقط)
-requests==2.34.2
-urllib3>=2.0,<3
-pandas==3.1.2
-Pillow==13.0.0
-rembg[cpu]==2.0.89
-google-genai==2.34.0
-google-auth==2.63.3
-google-api-python-client==2.203.0
-
-محلياً فقط لتوليد token.json أول مرة:
-google-auth-oauthlib>=1.1.0
+requests>=2.31.0
+urllib3>=1.26.0
+pandas>=2.0.0
+Pillow>=10.1.0
+rembg[cpu]>=2.0.50
+google-genai>=1.0.0,<3.0.0
+google-auth>=2.23.0
+google-api-python-client>=2.100.0
