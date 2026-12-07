@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 auto_daily.py  —  Pinterest -> Blogger -> Amazon affiliate automation
-Backgrounds: Pixabay API only (no Pexels).
+Backgrounds: Pixabay API only (no Pexels), vetted for luxury beauty backdrops.
 Pin spec: 1000x1500 (2:3), RGB JPEG, < 20MB.
 """
 
@@ -20,13 +20,13 @@ import logging
 import hashlib
 import subprocess
 from io import BytesIO
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import requests
 import pandas as pd
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps, ImageChops
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps
 from rembg import remove, new_session
 from google import genai
 from google.genai import types
@@ -95,7 +95,7 @@ os.makedirs(BG_CACHE_DIR, exist_ok=True)
 
 
 def _scopes():
-    """يقرأ SCOPES عند الحاجة فقط (كان يُقرأ وقت الاستيراد ويكسر أي تشغيل محلي)."""
+    """يقرأ SCOPES عند الحاجة فقط."""
     raw = os.environ.get("TOKEN_JSON", "").strip()
     if raw:
         try:
@@ -180,12 +180,14 @@ def get_font(size=58, kind="body"):
     return font
 
 
-def wrap_fit(draw, text, max_w, max_lines, start=100, min_size=40, kind="head"):
-    """يقسم النص لأسطر ويصغّر الخط تلقائيًا حتى يناسب العرض وعدد الأسطر."""
+def wrap_fit(draw, text, max_w, max_lines=3, start=90, min_size=40,
+             kind="head", max_h=275, line_mult=1.22):
+    """يقسم النص لأسطر ويصغّر الخط تلقائياً ليناسب العرض والارتفاع معاً."""
     words = str(text).split()
     if not words:
-        return [""], get_font(min_size, kind), min_size
-    lines = [text]
+        f = get_font(min_size, kind)
+        return [""], f, int(min_size * line_mult)
+    best = None
     for size in range(int(start), int(min_size) - 1, -3):
         font = get_font(size, kind)
         lines, cur = [], ""
@@ -199,15 +201,21 @@ def wrap_fit(draw, text, max_w, max_lines, start=100, min_size=40, kind="head"):
                 cur = w
         if cur:
             lines.append(cur)
-        if len(lines) <= max_lines and all(
-            draw.textlength(l, font=font) <= max_w for l in lines
+        bbox = draw.textbbox((0, 0), "AG", font=font)
+        line_h = max(int((bbox[3] - bbox[1]) * line_mult), int(size * 1.15))
+        total_h = line_h * len(lines)
+        best = (lines, font, line_h)
+        if (
+            len(lines) <= max_lines
+            and total_h <= max_h
+            and all(draw.textlength(l, font=font) <= max_w for l in lines)
         ):
-            return lines, font, size
-    return lines, get_font(min_size, kind), min_size
+            return lines, font, line_h
+    return best
 
 
 # ----------------------------------------------------------------------
-# Git آمن (subprocess بدل os.system)
+# Git آمن
 # ----------------------------------------------------------------------
 def _git(*args, quiet=False):
     r = subprocess.run(
@@ -301,8 +309,8 @@ def save_progress(link, stage, last_posted):
     df.loc[mask, "stage"] = str(stage)
     df.loc[mask, "last_posted"] = last_posted
     tmp = "products.csv.tmp"
-    df.to_csv(tmp, index=False)
-    shutil.move(tmp, "products.csv")      # كتابة ذرية: لا ملف نصفي عند التعطل
+    df.to_csv(tmp, index=False, encoding="utf-8")
+    shutil.move(tmp, "products.csv")
     git_push(["products.csv"], f"Update progress: {product_id(link)} -> stage {stage}")
 
 
@@ -428,21 +436,21 @@ def run_council_and_generate_content(product_name, stage, features=""):
         "adds 1 honest minor con to build buyer trust.\n"
         "- [Lazy US Pinterest Shopper]: Writes a scroll-stopping title "
         "(max 85 chars: search phrase + curiosity/benefit hook).\n"
-        "- [Art Director]: Selects a 2-4 word simple English Pixabay search "
-        "query for a clean, uncluttered, LOW-DETAIL vertical BACKGROUND photo "
-        "with NO people, faces, hands or text (e.g. 'marble podium', "
-        "'soft pink silk', 'white bathroom shelf', 'pastel studio backdrop'). "
-        "Avoid pure white and pure black scenes.\n"
+        "- [Art Director]: Selects a 2-4 word Pixabay texture/studio query "
+        "(e.g. 'cream silk texture', 'beige marble surface', 'soft blush "
+        "gradient', 'champagne bokeh'). NEVER query rooms, food, tables, "
+        "breakfast, flowers, watches, desks, people or objects.\n"
         "- [Pin Strategist]: Creates exactly "
         f"{PIN_VARIANTS} DIFFERENT pin variants for the same product, each "
         "with a different angle (e.g. problem, desire, smart-buy). Each "
-        "variant has: overlay_text (3-5 words UPPERCASE, no punctuation), "
-        "micro_benefit (2-5 words, UPPERCASE, a concrete benefit strip under "
-        "the headline, e.g. 'SALON SHINE AT HOME'), "
+        "variant has: overlay_text (2-4 SHORT punchy words UPPERCASE, max 24 "
+        "chars, no punctuation, e.g. 'NO MORE DRY LIPS' or 'GLASS SKIN GLOW'), "
+        "micro_benefit (2-4 words UPPERCASE, max 24 chars, concrete benefit, "
+        "e.g. '10-HOUR MOISTURE'), "
         "pin_title (max 95 chars, starts with the search phrase), "
         "pin_description (max 450 chars, natural sentences using words "
         "Pinterest users search, NO hashtags, ends with a soft call to "
-        "action), bg_query (2-4 words, different look per variant).\n"
+        "action), bg_query (2-4 words texture/studio query, different per variant).\n"
         "- [Emma & David - Direct-Response Copywriters]: Write a punchy "
         "blog intro (max 300 chars, NO hashtags, strong curiosity gap), "
         "Quick Verdict box, and a 1-line value_anchor (why checking the "
@@ -460,7 +468,6 @@ def run_council_and_generate_content(product_name, stage, features=""):
     )
     data = _gen(TEXT_MODELS, prompt)
 
-    # دروع ضد المفاتيح الناقصة: لا ينهار التشغيل بعد الآن
     data.setdefault("council_summary", "")
     data["pinterest_keyword"] = safe_get(data, "pinterest_keyword", product_name)
     data["pinterest_viral_title"] = safe_get(
@@ -471,8 +478,8 @@ def run_council_and_generate_content(product_name, stage, features=""):
         "pinterest_hook_description",
         f"A closer look at the {product_name} and who it really suits.",
     )
-    data["bg_query"] = safe_get(data, "bg_query", "soft aesthetic background")
-    data["overlay_text"] = safe_get(data, "overlay_text", "WORTH A SECOND LOOK")
+    data["bg_query"] = safe_get(data, "bg_query", "cream silk texture")
+    data["overlay_text"] = safe_get(data, "overlay_text", "WORTH A LOOK")
     data["micro_benefit"] = safe_get(data, "micro_benefit", "")
     data["part1_html"] = safe_get(data, "part1_html", "")
     data["part2_html"] = safe_get(data, "part2_html", "")
@@ -498,9 +505,9 @@ def build_variants(data, default_query):
         if isinstance(v, dict) and v.get("overlay_text"):
             out.append(
                 {
-                    "overlay": _cut(v["overlay_text"], 42).upper(),
+                    "overlay": _cut(v["overlay_text"], 28).upper(),
                     "micro": _cut(
-                        v.get("micro_benefit") or data.get("micro_benefit", ""), 28
+                        v.get("micro_benefit") or data.get("micro_benefit", ""), 26
                     ).upper(),
                     "title": _cut(
                         v.get("pin_title") or data["pinterest_viral_title"],
@@ -517,14 +524,14 @@ def build_variants(data, default_query):
     if not out:
         out.append(
             {
-                "overlay": _cut(data["overlay_text"], 42).upper(),
-                "micro": _cut(data.get("micro_benefit", ""), 28).upper(),
+                "overlay": _cut(data["overlay_text"], 28).upper(),
+                "micro": _cut(data.get("micro_benefit", ""), 26).upper(),
                 "title": _cut(data["pinterest_viral_title"], TITLE_LIMIT),
                 "desc": _cut(data["pinterest_hook_description"], DESC_LIMIT),
                 "query": default_query,
             }
         )
-    while len(out) < PIN_VARIANTS:          # تكملة آمنة لو النموذج قصّر
+    while len(out) < PIN_VARIANTS:
         base = dict(out[0])
         base["query"] = f"{base['query']} texture"
         out.append(base)
@@ -624,7 +631,6 @@ def select_product_images(row):
     return main_raw, [im for _, im in accepted]
 
 
-# rembg: تحميل الموديل مرة واحدة فقط (كان يُحمّل مع كل صورة)
 _REMBG = None
 
 
@@ -640,14 +646,13 @@ def _rembg_session():
 
 
 def _alpha_fill_ratio(img):
-    """نسبة البكسلات غير الشفافة — عبر الهيستوجرام (أسرع بكثير من getdata)."""
     hist = img.split()[3].histogram()
     total = sum(hist) or 1
     return sum(hist[21:]) / total
 
 
 def make_cutout(img, check_fill=False):
-    """تفريغ الخلفية وقص الحواف. يرجع None إذا كانت النتيجة غير صالحة."""
+    """تفريغ الخلفية وتنعيم الحواف وقصها."""
     try:
         out = remove(img, session=_rembg_session())
     except Exception as e:
@@ -659,6 +664,9 @@ def make_cutout(img, check_fill=False):
     if check_fill and _alpha_fill_ratio(out) < 0.04:
         log.info("  cutout rejected: almost empty")
         return None
+    r, g, b, a = out.split()
+    a = a.point(lambda p: 0 if p < 28 else p).filter(ImageFilter.GaussianBlur(0.6))
+    out = Image.merge("RGBA", (r, g, b, a))
     bbox = out.getbbox()
     return out.crop(bbox) if bbox else out
 
@@ -709,20 +717,19 @@ def compose_product(cutouts, mode):
 
 
 # ======================================================================
-# PIXABAY: الطبقة البديلة الكاملة لأي مزود صور آخر
+# PIXABAY: خلفيات استوديو نظيفة ومفحوصة بصرياً
 # ======================================================================
 class PixabayClient:
-    """بحث Pixabay مع كاش على القرص، احترام حد المعدل، واختيار أهدأ صورة."""
+    """بحث Pixabay في فئة الخلفيات فقط مع كاش على القرص واحترام حد المعدل."""
 
     ENDPOINT = "https://pixabay.com/api/"
-    MIN_INTERVAL = 0.7           # ~85 طلب/دقيقة < حد 100
+    MIN_INTERVAL = 0.7
 
     def __init__(self, api_key):
         self.key = api_key or ""
         self._last_call = 0.0
-        self._results = {}       # query -> hits
+        self._results = {}
 
-    # ---------- أدوات ----------
     @staticmethod
     def _cache_path(url):
         return os.path.join(
@@ -735,7 +742,7 @@ class PixabayClient:
             time.sleep(self.MIN_INTERVAL - delta)
         self._last_call = time.time()
 
-    def search(self, query, per_page=30):
+    def search(self, query, per_page=24):
         q = re.sub(r"[^A-Za-z0-9 +-]", " ", str(query)).strip()[:100]
         if not q or not self.key:
             return []
@@ -748,6 +755,7 @@ class PixabayClient:
                 params={
                     "key": self.key,
                     "q": q,
+                    "category": "backgrounds",
                     "image_type": "photo",
                     "orientation": "vertical",
                     "min_width": 900,
@@ -792,20 +800,12 @@ class PixabayClient:
 PIXABAY = PixabayClient(PIXABAY_API_KEY)
 
 
-def _busyness(img):
-    """كثافة الحواف: كلما قلّت كانت الخلفية أهدأ والنص فوقها أوضح."""
-    g = img.convert("L").resize((120, 180))
-    edges = g.filter(ImageFilter.FIND_EDGES)
-    hist = edges.histogram()
-    total = sum(hist) or 1
-    return sum(i * c for i, c in enumerate(hist)) / total
-
-
-def _dominant_color(img, default=(38, 32, 40)):
-    """اللون الغالب في المنتج — يُستخدم لتوليد خلفية متناغمة عند فشل Pixabay."""
+def _dominant_color(img, default=(42, 34, 38)):
+    """اللون الغالب في المنتج — يُستخدم لتوليد خلفية استوديو متناغمة عند الحاجة."""
     try:
         small = img.convert("RGBA").resize((48, 48))
-        px = [p for p in small.getdata() if p[3] > 70]
+        getter = getattr(small, "get_flattened_data", small.getdata)
+        px = [p for p in getter() if p[3] > 70]
         if not px:
             return default
         r = sum(p[0] for p in px) // len(px)
@@ -821,8 +821,8 @@ def _shade(rgb, factor):
 
 
 def gradient_bg(base_rgb, seed=0):
-    """خلفية متدرجة + هالة ضوئية: بديل أنيق لصورة Pixabay عند الفشل."""
-    top = _shade(base_rgb, 0.45)
+    """خلفية استوديو متدرجة + هالة ضوئية دافئة متناغمة مع المنتج."""
+    top = _shade(base_rgb, 0.42)
     bottom = _shade(base_rgb, 0.16)
     bg = Image.new("RGB", (PIN_W, PIN_H), top)
     d = ImageDraw.Draw(bg)
@@ -834,96 +834,104 @@ def gradient_bg(base_rgb, seed=0):
         )
     glow = Image.new("L", (PIN_W, PIN_H), 0)
     gd = ImageDraw.Draw(glow)
-    cx = 350 + (seed % 3) * 150
-    gd.ellipse([cx - 420, 560, cx + 420, 1180], fill=90)
-    glow = glow.filter(ImageFilter.GaussianBlur(170))
-    light = Image.new("RGB", (PIN_W, PIN_H), _shade(base_rgb, 1.5))
+    cx = 360 + (seed % 3) * 140
+    gd.ellipse([cx - 420, 540, cx + 420, 1180], fill=95)
+    glow = glow.filter(ImageFilter.GaussianBlur(180))
+    light = Image.new("RGB", (PIN_W, PIN_H), _shade(base_rgb, 1.45))
     return Image.composite(light, bg, glow).convert("RGBA")
 
 
+def _is_clean_backdrop(img):
+    """يتأكد بصرياً أن الخلفية خامة نظيفة وليست طعاماً أو ساعات أو أدوات."""
+    prompt = (
+        "Inspect this candidate background for a luxury beauty Pinterest pin. "
+        "Return ONLY JSON: {\"clean\": bool}. "
+        "TRUE ONLY if it is a clean minimalist texture, silk/satin fabric, "
+        "marble/stone surface, soft light gradient, subtle studio wall, or "
+        "abstract bokeh. FALSE if it shows ANY food, drinks, cookies, waffles, "
+        "cups, watches, pens, notebooks, bags, people, faces, hands, holiday "
+        "items, text, or cluttered objects."
+    )
+    try:
+        res = _gen(
+            VISION_MODELS,
+            [prompt, types.Part.from_bytes(data=_jpeg_bytes(img, 384), mime_type="image/jpeg")],
+            tries=1,
+        )
+        return bool(res.get("clean"))
+    except Exception:
+        return False
+
+
 def fetch_background(query, offset, fallback_rgb, seed=0):
-    """يجرّب 3 صيغ بحث، يقيّم 3 مرشحين، ويعيد أهدأ خلفية. وإلا تدرّج لوني."""
+    """يجلب خلفية نظيفة ومفحوصة بصرياً من Pixabay، وإلا يولد خلفية استوديو فاخرة."""
     words = str(query).split()
     attempts = [
         str(query),
         " ".join(words[:2]) if len(words) > 1 else "",
-        random.Random(seed).choice(
-            ["soft pastel backdrop", "marble texture", "silk fabric",
-             "minimal studio background", "beige linen"]
-        ),
+        random.Random(seed).choice([
+            "silk fabric texture", "marble stone texture",
+            "soft beige gradient", "minimalist pastel bokeh",
+        ]),
     ]
     for q in [a for a in attempts if a.strip()]:
         hits = PIXABAY.search(q)
         if not hits:
             continue
         pool = hits[: min(len(hits), 12)]
-        picks = [pool[(offset + i) % len(pool)] for i in range(min(3, len(pool)))]
-        scored = []
+        picks = [pool[(offset + i) % len(pool)] for i in range(min(4, len(pool)))]
         for h in picks:
             thumb_url = h.get("webformatURL") or h.get("largeImageURL")
             if not thumb_url:
                 continue
             th = PIXABAY.download(thumb_url)
-            if th is None:
+            if th is None or not _is_clean_backdrop(th):
                 continue
-            scored.append((_busyness(th), h))
-        if not scored:
-            continue
-        scored.sort(key=lambda x: x[0])
-        best = scored[0][1]
-        full = PIXABAY.download(best.get("largeImageURL") or best["webformatURL"])
-        if full is None:
-            continue
-        bg = ImageOps.fit(full, (PIN_W, PIN_H), Image.Resampling.LANCZOS)
-        bg = bg.filter(ImageFilter.GaussianBlur(radius=2.2))
-        log.info("  background: pixabay '%s' (calmness %.1f)", q, scored[0][0])
-        return bg.convert("RGBA")
-    log.info("  background: generated gradient (pixabay empty)")
+            full = PIXABAY.download(h.get("largeImageURL") or thumb_url)
+            if full is None:
+                continue
+            bg = ImageOps.fit(full, (PIN_W, PIN_H), Image.Resampling.LANCZOS)
+            bg = bg.filter(ImageFilter.GaussianBlur(radius=7.0))
+            log.info("  background: clean pixabay '%s'", q)
+            return bg.convert("RGBA")
+    log.info("  background: luxury studio gradient (no clean pixabay hit)")
     return gradient_bg(fallback_rgb, seed)
 
 
 # ======================================================================
-# تصميم البن: 3 قوالب + عناصر مشتركة
+# تصميم البن: 3 قوالب Luxury Beauty تحريرية بلا تداخل
 # ======================================================================
 THEMES = {
     1: {
-        "accent": (232, 190, 105),
+        "accent": (228, 188, 120),
         "ink": (255, 255, 255),
-        "dark": (20, 18, 22),
-        "base": (34, 28, 36),
-        "badge": "THE AT-HOME FIX",
+        "dark": (24, 20, 22),
+        "base": (42, 34, 38),
+        "badge": "LUXURY BEAUTY PICK",
         "cta": "SEE WHY IT WORKS",
     },
     2: {
-        "accent": (245, 205, 130),
+        "accent": (235, 198, 132),
         "ink": (255, 255, 255),
-        "dark": (20, 20, 20),
-        "base": (45, 38, 42),
+        "dark": (22, 20, 22),
+        "base": (48, 38, 42),
         "badge": "HONEST BREAKDOWN",
-        "cta": "IS IT WORTH THE PRICE",
+        "cta": "IS IT WORTH IT",
     },
     3: {
-        "accent": (245, 210, 140),
+        "accent": (232, 192, 128),
         "ink": (255, 255, 255),
-        "dark": (35, 10, 18),
-        "base": (75, 20, 38),
+        "dark": (30, 14, 20),
+        "base": (68, 24, 40),
         "badge": "SMART BUYER GUIDE",
         "cta": "COMPARE AND SAVE",
     },
 }
 
-SITE_TAG = os.environ.get("SITE_TAG", "").strip().upper()  # اسم موقعك أسفل البن
-
-
-def _region_brightness(img, box):
-    region = img.convert("L").crop(box).resize((40, 40))
-    hist = region.histogram()
-    total = sum(hist) or 1
-    return sum(i * c for i, c in enumerate(hist)) / total
+SITE_TAG = os.environ.get("SITE_TAG", "").strip().upper()
 
 
 def _scrim(canvas, box, strength):
-    """طبقة تعتيم متدرجة فوق منطقة محددة لضمان قراءة النص."""
     x0, y0, x1, y1 = box
     h = y1 - y0
     mask = Image.new("L", (x1 - x0, h), 0)
@@ -931,51 +939,62 @@ def _scrim(canvas, box, strength):
     for y in range(h):
         t = y / max(h - 1, 1)
         md.line([(0, y), (x1 - x0, y)], fill=int(strength * (1 - t) ** 1.25))
-    layer = Image.new("RGBA", (x1 - x0, h), (8, 8, 12, 255))
+    layer = Image.new("RGBA", (x1 - x0, h), (14, 12, 14, 255))
     layer.putalpha(mask)
     canvas.alpha_composite(layer, (x0, y0))
 
 
-def _bottom_fade(canvas, start_y, strength=190):
+def _bottom_fade(canvas, start_y, strength=195):
     h = PIN_H - start_y
     mask = Image.new("L", (PIN_W, h), 0)
     md = ImageDraw.Draw(mask)
     for y in range(h):
-        md.line([(0, y), (PIN_W, y)], fill=int(strength * (y / max(h - 1, 1)) ** 1.2))
-    layer = Image.new("RGBA", (PIN_W, h), (8, 8, 12, 255))
+        md.line([(0, y), (PIN_W, y)], fill=int(strength * (y / max(h - 1, 1)) ** 1.15))
+    layer = Image.new("RGBA", (PIN_W, h), (14, 12, 14, 255))
     layer.putalpha(mask)
     canvas.alpha_composite(layer, (0, start_y))
 
 
-def _text_shadow(draw, xy, text, font, fill, anchor="mm", offset=3):
-    x, y = xy
-    draw.text((x + offset, y + offset), text, font=font, fill=(0, 0, 0), anchor=anchor)
-    draw.text((x, y), text, font=font, fill=fill, anchor=anchor)
-
-
-def _pill(draw, cx, cy, text, font, bg, fg, pad=42, h=66):
+def _pill(draw, cx, cy, text, font, bg, fg, pad=36, h=50, outline=None):
     w = int(draw.textlength(text, font=font)) + pad * 2
     draw.rounded_rectangle(
-        [cx - w // 2, cy - h // 2, cx + w // 2, cy + h // 2], radius=h // 2, fill=bg
+        [cx - w // 2, cy - h // 2, cx + w // 2, cy + h // 2],
+        radius=h // 2, fill=bg, outline=outline, width=2 if outline else 0,
     )
     draw.text((cx, cy), text, font=font, fill=fg, anchor="mm")
     return w
 
 
+def _draw_headline_box(draw, text, top_y, bottom_y, max_w, color_main,
+                       color_last, shadow=False):
+    lines, hf, line_h = wrap_fit(
+        draw, text, max_w, max_lines=3, start=92, min_size=40,
+        max_h=bottom_y - top_y,
+    )
+    total_h = line_h * len(lines)
+    y = top_y + (bottom_y - top_y - total_h) // 2 + line_h // 2
+    for i, line in enumerate(lines):
+        fill = color_last if (i == len(lines) - 1 and len(lines) > 1) else color_main
+        if shadow:
+            draw.text((PIN_W // 2 + 2, y + 3), line, font=hf,
+                      fill=(0, 0, 0), anchor="mm")
+        draw.text((PIN_W // 2, y), line, font=hf, fill=fill, anchor="mm")
+        y += line_h
+
+
 def _ground_shadow(canvas, prod_img, px, py):
-    """ظل أرضي بيضاوي + ظل ناعم خلف المنتج = مظهر تصوير حقيقي لا قصّ لاصق."""
     soft = Image.new("RGBA", (PIN_W, PIN_H), (0, 0, 0, 0))
-    silhouette = Image.new("RGBA", prod_img.size, (0, 0, 0, 150))
-    soft.paste(silhouette, (px + 10, py + 22), mask=prod_img.split()[3])
-    soft = soft.filter(ImageFilter.GaussianBlur(26))
+    silhouette = Image.new("RGBA", prod_img.size, (0, 0, 0, 115))
+    soft.paste(silhouette, (px + 8, py + 18), mask=prod_img.split()[3])
+    soft = soft.filter(ImageFilter.GaussianBlur(24))
 
     ellipse = Image.new("RGBA", (PIN_W, PIN_H), (0, 0, 0, 0))
     ed = ImageDraw.Draw(ellipse)
     cx = px + prod_img.width // 2
-    cy = py + prod_img.height - 6
-    rw = int(prod_img.width * 0.42)
-    ed.ellipse([cx - rw, cy - 34, cx + rw, cy + 34], fill=(0, 0, 0, 120))
-    ellipse = ellipse.filter(ImageFilter.GaussianBlur(28))
+    cy = py + prod_img.height - 4
+    rw = int(prod_img.width * 0.40)
+    ed.ellipse([cx - rw, cy - 26, cx + rw, cy + 26], fill=(0, 0, 0, 100))
+    ellipse = ellipse.filter(ImageFilter.GaussianBlur(22))
 
     canvas.alpha_composite(ellipse)
     canvas.alpha_composite(soft)
@@ -986,9 +1005,9 @@ def _product_glow(canvas, prod_img, px, py, accent):
     gd = ImageDraw.Draw(glow)
     cx, cy = px + prod_img.width // 2, py + prod_img.height // 2
     gd.ellipse(
-        [cx - prod_img.width // 2 - 60, cy - prod_img.height // 2 - 60,
-         cx + prod_img.width // 2 + 60, cy + prod_img.height // 2 + 60],
-        fill=70,
+        [cx - prod_img.width // 2 - 50, cy - prod_img.height // 2 - 50,
+         cx + prod_img.width // 2 + 50, cy + prod_img.height // 2 + 50],
+        fill=75,
     )
     glow = glow.filter(ImageFilter.GaussianBlur(90))
     layer = Image.new("RGBA", (PIN_W, PIN_H), (*accent, 255))
@@ -1008,148 +1027,131 @@ def _finalize(canvas, output_path):
 
 
 # ---------------------- القوالب الثلاثة ----------------------
-def _tpl_spotlight(canvas, t, overlay, micro, prod_layer):
-    draw = ImageDraw.Draw(canvas)
-    bright = _region_brightness(canvas, (0, 40, PIN_W, 520))
-    _scrim(canvas, (0, 0, PIN_W, 620), 150 + int(bright * 0.35))
-    _bottom_fade(canvas, 1150)
+def _tpl_luxe_card(canvas, t, overlay, micro, prod_layer):
+    _scrim(canvas, (0, 0, PIN_W, 500), 210)
+    _bottom_fade(canvas, 1180, 210)
     draw = ImageDraw.Draw(canvas)
 
-    draw.rectangle([26, 26, PIN_W - 26, PIN_H - 26], outline=t["accent"], width=3)
-    _pill(draw, PIN_W // 2, 96, t["badge"], get_font(32, "body"),
-          t["accent"], t["dark"])
+    _pill(draw, PIN_W // 2, 82, t["badge"], get_font(26, "body"),
+          t["accent"], t["dark"], h=48)
+    _draw_headline_box(draw, overlay, 126, 408, 840, t["ink"], t["accent"], shadow=True)
 
-    lines, hf, hs = wrap_fit(draw, overlay, 840, 4, start=98, min_size=44)
-    line_h = int(hs * 1.4)
-    y = 180 + (330 - line_h * len(lines)) // 2 + line_h // 2
-    for i, line in enumerate(lines):
-        color = t["accent"] if i == len(lines) - 1 else t["ink"]
-        _text_shadow(draw, (PIN_W // 2, y), line, hf, color)
-        y += line_h
+    # ظل داكن تحت البطاقة العاجية ثم البطاقة نفسها
+    card_shadow = Image.new("RGBA", (PIN_W, PIN_H), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(card_shadow)
+    sd.rounded_rectangle([84, 438, 916, 1253], radius=44, fill=(0, 0, 0, 95))
+    canvas.alpha_composite(card_shadow.filter(ImageFilter.GaussianBlur(22)))
 
-    if micro:
-        mf = get_font(34, "body")
-        mw = int(draw.textlength(micro, font=mf))
-        draw.line(
-            [(PIN_W // 2 - mw // 2 - 40, y + 4), (PIN_W // 2 + mw // 2 + 40, y + 4)],
-            fill=t["accent"], width=2,
-        )
-        _text_shadow(draw, (PIN_W // 2, y + 44), micro, mf, t["ink"], offset=2)
-
-    prod = ImageOps.contain(prod_layer, (770, 700), Image.Resampling.LANCZOS)
-    px = (PIN_W - prod.width) // 2
-    py = 600 + (700 - prod.height) // 2
-    _product_glow(canvas, prod, px, py, t["accent"])
-    _ground_shadow(canvas, prod, px, py)
-    canvas.alpha_composite(prod, (px, py))
-
-    draw = ImageDraw.Draw(canvas)
-    draw.rounded_rectangle([150, 1305, 850, 1408], radius=52, fill=t["accent"])
-    draw.text((PIN_W // 2, 1356), t["cta"], fill=t["dark"],
-              font=get_font(42, "body"), anchor="mm")
-
-
-def _tpl_card(canvas, t, overlay, micro, prod_layer):
-    draw = ImageDraw.Draw(canvas)
-    _scrim(canvas, (0, 0, PIN_W, 560), 180)
-    _bottom_fade(canvas, 1180, 200)
-    draw = ImageDraw.Draw(canvas)
-
-    _pill(draw, PIN_W // 2, 86, t["badge"], get_font(30, "body"),
-          t["accent"], t["dark"], h=60)
-
-    lines, hf, hs = wrap_fit(draw, overlay, 860, 3, start=94, min_size=46)
-    line_h = int(hs * 1.38)
-    y = 170 + line_h // 2
-    for i, line in enumerate(lines):
-        _text_shadow(draw, (PIN_W // 2, y), line,
-                     hf, t["accent"] if i == len(lines) - 1 else t["ink"])
-        y += line_h
-
-    # بطاقة بيضاء خلف المنتج: تباين عالٍ يوقف السكرول
     card = Image.new("RGBA", (PIN_W, PIN_H), (0, 0, 0, 0))
     cd = ImageDraw.Draw(card)
-    cd.rounded_rectangle([90, 470, 910, 1250], radius=42, fill=(252, 250, 247, 242))
-    cd.rounded_rectangle([90, 470, 910, 1250], radius=42,
-                         outline=(*t["accent"], 255), width=4)
-    shadow = card.filter(ImageFilter.GaussianBlur(22))
-    canvas.alpha_composite(shadow)
+    cd.rounded_rectangle([84, 430, 916, 1245], radius=44, fill=(252, 249, 244, 248))
+    cd.rounded_rectangle([84, 430, 916, 1245], radius=44,
+                         outline=(*t["accent"], 220), width=3)
     canvas.alpha_composite(card)
 
-    prod = ImageOps.contain(prod_layer, (700, 620), Image.Resampling.LANCZOS)
+    prod = ImageOps.contain(prod_layer, (680, 620), Image.Resampling.LANCZOS)
     px = (PIN_W - prod.width) // 2
-    py = 520 + (640 - prod.height) // 2
+    py = 465 + (645 - prod.height) // 2
     _ground_shadow(canvas, prod, px, py)
     canvas.alpha_composite(prod, (px, py))
 
     draw = ImageDraw.Draw(canvas)
     if micro:
-        draw.text((PIN_W // 2, 1200), micro, fill=(60, 50, 45),
-                  font=get_font(36, "body"), anchor="mm")
-    draw.rounded_rectangle([120, 1300, 880, 1412], radius=18, fill=t["accent"])
-    draw.text((PIN_W // 2, 1356), t["cta"], fill=t["dark"],
-              font=get_font(44, "body"), anchor="mm")
+        draw.line([(260, 1138), (740, 1138)], fill=(225, 215, 200), width=2)
+        draw.text((PIN_W // 2, 1188), micro, fill=(48, 38, 34),
+                  font=get_font(32, "body"), anchor="mm")
+
+    draw.rounded_rectangle([140, 1295, 860, 1398], radius=52, fill=t["accent"])
+    draw.text((PIN_W // 2, 1346), t["cta"], fill=t["dark"],
+              font=get_font(38, "body"), anchor="mm")
 
 
-def _tpl_editorial(canvas, t, overlay, micro, prod_layer):
+def _tpl_editorial_split(canvas, t, overlay, micro, prod_layer):
+    ivory = (248, 244, 238)
+    top = Image.new("RGBA", (PIN_W, 560), (*ivory, 255))
+    canvas.alpha_composite(top, (0, 0))
+    fade = Image.new("RGBA", (PIN_W, 110), (*ivory, 255))
+    fmask = Image.new("L", (PIN_W, 110), 0)
+    fd = ImageDraw.Draw(fmask)
+    for y in range(110):
+        fd.line([(0, y), (PIN_W, y)], fill=int(255 * (1 - y / 109)))
+    fade.putalpha(fmask)
+    canvas.alpha_composite(fade, (0, 560))
+    _bottom_fade(canvas, 1180, 195)
+
     draw = ImageDraw.Draw(canvas)
-    _scrim(canvas, (0, 0, PIN_W, 520), 165)
-    _bottom_fade(canvas, 1120, 205)
-    draw = ImageDraw.Draw(canvas)
+    draw.rectangle([0, 0, PIN_W, 12], fill=t["accent"])
+    _pill(draw, PIN_W // 2, 74, t["badge"], get_font(25, "body"),
+          (234, 224, 210), (54, 42, 36), h=46)
+    _draw_headline_box(draw, overlay, 116, 400, 850,
+                       (28, 24, 22), (165, 108, 62), shadow=False)
 
-    draw.rectangle([0, 0, PIN_W, 16], fill=t["accent"])
-    bf = get_font(30, "body")
-    draw.rectangle([64, 70, 64 + int(draw.textlength(t["badge"], font=bf)) + 56, 132],
-                   fill=t["accent"])
-    draw.text((92, 101), t["badge"], fill=t["dark"], font=bf, anchor="lm")
-
-    lines, hf, hs = wrap_fit(draw, overlay, 820, 4, start=96, min_size=44)
-    line_h = int(hs * 1.36)
-    y = 190 + line_h // 2
-    for i, line in enumerate(lines):
-        _text_shadow(draw, (64, y), line, hf,
-                     t["accent"] if i == len(lines) - 1 else t["ink"], anchor="lm")
-        y += line_h
-    draw.line([(64, y + 6), (300, y + 6)], fill=t["accent"], width=5)
     if micro:
-        draw.text((64, y + 60), micro, fill=t["ink"],
-                  font=get_font(34, "body"), anchor="lm")
+        _pill(draw, PIN_W // 2, 456, micro, get_font(28, "body"),
+              (238, 228, 214), (48, 38, 34), pad=34, h=50)
 
-    prod = ImageOps.contain(prod_layer, (820, 660), Image.Resampling.LANCZOS)
+    prod = ImageOps.contain(prod_layer, (740, 640), Image.Resampling.LANCZOS)
     px = (PIN_W - prod.width) // 2
-    py = 640 + (660 - prod.height) // 2
+    py = 590 + (660 - prod.height) // 2
     _product_glow(canvas, prod, px, py, t["accent"])
     _ground_shadow(canvas, prod, px, py)
     canvas.alpha_composite(prod, (px, py))
 
     draw = ImageDraw.Draw(canvas)
-    draw.rounded_rectangle([64, 1300, PIN_W - 64, 1410], radius=14,
-                           outline=t["accent"], width=4)
-    draw.text((PIN_W // 2, 1355), t["cta"], fill=t["accent"],
-              font=get_font(42, "body"), anchor="mm")
+    draw.rounded_rectangle([140, 1295, 860, 1398], radius=52, fill=(28, 24, 22))
+    draw.text((PIN_W // 2, 1346), t["cta"], fill=ivory,
+              font=get_font(38, "body"), anchor="mm")
 
 
-TEMPLATES = [_tpl_spotlight, _tpl_card, _tpl_editorial]
+def _tpl_dark_glam(canvas, t, overlay, micro, prod_layer):
+    tint = Image.new("RGBA", (PIN_W, PIN_H), (*t["base"], 135))
+    canvas.alpha_composite(tint)
+    _scrim(canvas, (0, 0, PIN_W, 520), 195)
+    _bottom_fade(canvas, 1150, 215)
+    draw = ImageDraw.Draw(canvas)
+
+    _pill(draw, PIN_W // 2, 82, t["badge"], get_font(26, "body"),
+          t["accent"], t["dark"], h=48)
+    _draw_headline_box(draw, overlay, 124, 404, 840, t["ink"], t["accent"], shadow=True)
+
+    if micro:
+        _pill(draw, PIN_W // 2, 460, micro, get_font(28, "body"),
+              (20, 18, 20, 215), t["ink"], pad=34, h=50, outline=(*t["accent"], 255))
+
+    prod = ImageOps.contain(prod_layer, (760, 690), Image.Resampling.LANCZOS)
+    px = (PIN_W - prod.width) // 2
+    py = 540 + (700 - prod.height) // 2
+    _product_glow(canvas, prod, px, py, t["accent"])
+    _ground_shadow(canvas, prod, px, py)
+    canvas.alpha_composite(prod, (px, py))
+
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle([140, 1295, 860, 1398], radius=52, fill=t["accent"])
+    draw.text((PIN_W // 2, 1346), t["cta"], fill=t["dark"],
+              font=get_font(38, "body"), anchor="mm")
+
+
+TEMPLATES = [_tpl_luxe_card, _tpl_editorial_split, _tpl_dark_glam]
 
 
 def create_pin_image(
     prod_layer, overlay_text, bg_query, output_path,
     stage, variant=0, seed=0, micro_text="",
 ):
-    """ينتج بن 1000x1500 جاهزًا لبنترست بقالب مختلف لكل نسخة."""
+    """ينتج بن 1000x1500 بمظهر تحريري فاخر وتنوع تلقائي بين القوالب."""
     t = THEMES.get(stage, THEMES[1])
     base_rgb = _dominant_color(prod_layer, t["base"])
     canvas = fetch_background(
         bg_query, seed + (stage - 1) + variant, base_rgb, seed
     ).convert("RGBA")
 
-    tpl = TEMPLATES[(stage - 1 + variant) % len(TEMPLATES)]
+    tpl = TEMPLATES[(seed + stage - 1 + variant) % len(TEMPLATES)]
     tpl(canvas, t, str(overlay_text).upper(), str(micro_text).upper(), prod_layer)
 
     if SITE_TAG:
         d = ImageDraw.Draw(canvas)
-        d.text((PIN_W // 2, 1455), SITE_TAG, fill=(255, 255, 255),
-               font=get_font(26, "body"), anchor="mm")
+        d.text((PIN_W // 2, 1452), SITE_TAG, fill=(245, 240, 232),
+               font=get_font(24, "body"), anchor="mm")
 
     _finalize(canvas, output_path)
     return output_path
@@ -1188,7 +1190,6 @@ def publish_to_blogger(service, data, hero, pin_title, pin_desc, link,
     con = data.get("quick_verdict_con", "")
     disclosure = "As an Amazon Associate I earn from qualifying purchases."
 
-    # الصورة الأولى في المقال هي البن 2:3 — هي ما يلتقطه RSS وزر الحفظ
     hero_block = (
         f'<p style="text-align:center">'
         f'<a href="{link}" rel="nofollow sponsored noopener" target="_blank">'
@@ -1303,9 +1304,9 @@ def process_row(service, row, today):
     n_extras = len(cutouts) - 1
     log.info("Usable extra angles: %d | pin variants: %d", n_extras, len(variants))
 
-    seed = zlib.crc32(pid.encode()) % 7
+    seed = zlib.crc32(pid.encode()) % 97
     domain = ".".join(["raw", "githubusercontent", "com"])
-    stamp = datetime.utcnow().strftime("%m%d%H%M")   # يكسر كاش raw.github
+    stamp = datetime.now(timezone.utc).strftime("%m%d%H%M")
     files, urls = [], []
     for k, v in enumerate(variants):
         mode = pick_mode(n_extras, nxt, k)
@@ -1356,7 +1357,7 @@ def run_daily_schedule():
 
     for _, row in df.iterrows():
         if count >= POSTS_PER_DAY:
-            break                                   # كان continue: لفّ بلا داعٍ
+            break
         stage = _stage(row["stage"])
         if stage >= 3:
             continue
@@ -1377,7 +1378,7 @@ def run_daily_schedule():
         try:
             process_row(service, row, today)
             count += 1
-            if count < POSTS_PER_DAY:
+            if count < POSTS_PER_DAY and not DRY_RUN:
                 wait = DELAY_MINUTES * 60 + random.randint(0, 120)
                 log.info("waiting %d s before next post", wait)
                 time.sleep(wait)
