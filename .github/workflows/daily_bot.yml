@@ -1,0 +1,91 @@
+name: Pinterest Council Auto Blogger
+
+on:
+  schedule:
+    # يعمل يومياً الساعة 01:00 UTC = 8:00 مساءً بتوقيت نيويورك (ذروة أمريكا)
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'DRY_RUN: ينتج الصور فقط بدون نشر (1 = تجربة، 0 = نشر حقيقي)'
+        required: false
+        default: '0'
+      pin_variants:
+        description: 'عدد تصاميم البن لكل مقال (1-3)'
+        required: false
+        default: '1'
+
+permissions:
+  contents: write
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      # ── 1. استنساخ المستودع ──────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # ضروري لأن الكود يعمل git pull --rebase داخلياً
+
+      # ── 2. Python 3.12 مع كاش pip ────────────────────────────────────
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip              # يحفظ حزم pip بين التشغيلات
+
+      # ── 3. تثبيت المكتبات من requirements.txt ───────────────────────
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # ── 4. كاش موديل rembg (u2net ~170MB) ───────────────────────────
+      - name: Cache rembg model
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.u2net
+            ~/.cache/rembg
+          key: rembg-u2net-${{ hashFiles('requirements.txt') }}
+
+      # ── 5. تحميل الموديل مرة واحدة قبل التشغيل الفعلي ──────────────
+      - name: Warm up rembg model
+        run: python -c "from rembg import new_session; new_session('u2net'); print('rembg ready')"
+
+      # ── 6. إنشاء مجلدات مطلوبة ───────────────────────────────────────
+      - name: Prepare directories
+        run: |
+          mkdir -p pins .bgcache fonts
+          echo ".bgcache/" >> .gitignore
+          echo "*.tmp" >> .gitignore
+
+      # ── 7. التشغيل الرئيسي ───────────────────────────────────────────
+      - name: Run Council Auto Daily Script
+        env:
+          GEMINI_API_KEY:    ${{ secrets.GEMINI_API_KEY }}
+          PIXABAY_API_KEY:   ${{ secrets.PIXABAY_API_KEY }}
+          TOKEN_JSON:        ${{ secrets.TOKEN_JSON }}
+          BLOG_ID:           ${{ secrets.BLOG_ID }}
+          GITHUB_REPO:       ${{ github.repository }}
+          GITHUB_BRANCH:     main
+          DRY_RUN:           ${{ github.event.inputs.dry_run || '0' }}
+          PIN_VARIANTS:      ${{ github.event.inputs.pin_variants || '1' }}
+          SITE_TAG:          ${{ secrets.SITE_TAG }}
+          POSTS_PER_DAY:     '3'
+          DELAY_MINUTES:     '10'
+          DAYS_BETWEEN_STAGES: '10'
+          REMBG_MODEL:       u2net
+        run: python auto_daily.py
+
+      # ── 8. حفظ الـ gitignore فقط (الكود يتولى push الملفات المهمة) ──
+      - name: Commit .gitignore if changed
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add .gitignore 2>/dev/null || true
+          git diff --cached --quiet && echo "nothing to commit" || git commit -m "chore: update .gitignore"
+          git push origin HEAD:main 2>/dev/null || true
