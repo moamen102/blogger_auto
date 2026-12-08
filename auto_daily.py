@@ -1,31 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-auto_daily.py — Pinterest -> Blogger -> Amazon affiliate automation
-
-Key behaviour:
-- Generates clean 1000x1500 Pinterest images.
-- Uses a generated product-matched studio background by default.
-- Pixabay is optional and is used only as a subtle vetted texture.
-- Prevents unsupported numerical and medical claims.
-- Publishes articles to Blogger.
-- Stores generated pins and product progress in GitHub.
-
-Required environment variables:
-- GEMINI_API_KEY
-- TOKEN_JSON
-- PIXABAY_API_KEY       Optional when USE_PIXABAY_TEXTURES=0
-- BLOG_ID               Optional if the default below is correct
-
-Optional environment variables:
-- USE_PIXABAY_TEXTURES=0
-- PIN_VARIANTS=1
-- POSTS_PER_DAY=3
-- DELAY_MINUTES=10
-- DAYS_BETWEEN_STAGES=10
-- DRY_RUN=0
-- SITE_TAG=
-- REMBG_MODEL=u2net
+auto_daily.py  —  Pinterest -> Blogger -> Amazon affiliate automation
+Editorial Beauty Pin Engine + Pixabay subtle studio textures.
+Pin spec: 1000x1500 (2:3), RGB JPEG, < 20MB.
 """
 
 import os
@@ -36,12 +14,10 @@ import json
 import glob
 import html
 import zlib
-import math
 import random
 import shutil
 import logging
 import hashlib
-import colorsys
 import subprocess
 from io import BytesIO
 from datetime import datetime, timedelta, timezone
@@ -50,7 +26,7 @@ import requests
 import pandas as pd
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps, ImageEnhance
 from rembg import remove, new_session
 from google import genai
 from google.genai import types
@@ -58,10 +34,9 @@ from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 
-# ======================================================================
-# General configuration
-# ======================================================================
-
+# ----------------------------------------------------------------------
+# إعدادات عامة
+# ----------------------------------------------------------------------
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-7s | %(message)s",
@@ -69,44 +44,26 @@ logging.basicConfig(
 )
 log = logging.getLogger("auto_daily")
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip()
-BLOG_ID = os.environ.get("BLOG_ID", "890712200072433150").strip()
-GITHUB_REPO = os.environ.get(
-    "GITHUB_REPO", "moamen102/blogger_auto"
-).strip()
-GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "")
+BLOG_ID = os.environ.get("BLOG_ID", "890712200072433150")
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "moamen102/blogger_auto")
+GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
 
-POSTS_PER_DAY = max(1, int(os.environ.get("POSTS_PER_DAY", "3")))
-DELAY_MINUTES = max(0, int(os.environ.get("DELAY_MINUTES", "10")))
-DAYS_BETWEEN_STAGES = max(
-    1, int(os.environ.get("DAYS_BETWEEN_STAGES", "10"))
-)
+POSTS_PER_DAY = int(os.environ.get("POSTS_PER_DAY", "3"))
+DELAY_MINUTES = int(os.environ.get("DELAY_MINUTES", "10"))
+DAYS_BETWEEN_STAGES = int(os.environ.get("DAYS_BETWEEN_STAGES", "10"))
 
-DRY_RUN = os.environ.get("DRY_RUN", "0").strip() == "1"
-
-# Pixabay is disabled by default. If enabled, its image is only blended
-# as a subtle texture and never used as the complete background.
-USE_PIXABAY_TEXTURES = (
-    os.environ.get("USE_PIXABAY_TEXTURES", "0").strip() == "1"
-)
-
-PIN_VARIANTS = max(
-    1,
-    min(3, int(os.environ.get("PIN_VARIANTS", "1"))),
-)
-
+DRY_RUN = os.environ.get("DRY_RUN", "0") == "1"
+PIN_VARIANTS = max(1, min(3, int(os.environ.get("PIN_VARIANTS", "1"))))
 BULK_FILE = "pinterest_bulk.csv"
 PIN_DIR = "pins"
 BG_CACHE_DIR = ".bgcache"
 
-PIN_W = 1000
-PIN_H = 1500
+PIN_W, PIN_H = 1000, 1500
 MAX_PIN_BYTES = 20 * 1024 * 1024
 TITLE_LIMIT = 100
 DESC_LIMIT = 500
-
-SITE_TAG = os.environ.get("SITE_TAG", "").strip().upper()
 
 BOARDS = {
     "luxury_skincare": "Luxury Skincare Finds",
@@ -126,2848 +83,1056 @@ PRODUCT_COLS = [
     "last_posted",
 ]
 
-TEXT_MODELS = [
-    "gemini-3-flash-preview",
-    "gemini-2.5-flash",
-]
-
-VISION_MODELS = [
-    "gemini-3-flash-preview",
-    "gemini-2.5-flash",
-]
-
-if not GEMINI_API_KEY:
-    log.warning("GEMINI_API_KEY is empty")
+TEXT_MODELS = ["gemini-3-flash-preview", "gemini-2.5-flash"]
+VISION_MODELS = ["gemini-3-flash-preview", "gemini-2.5-flash"]
 
 client = genai.Client(api_key=GEMINI_API_KEY)
-
 os.makedirs(PIN_DIR, exist_ok=True)
 os.makedirs(BG_CACHE_DIR, exist_ok=True)
 
-# ======================================================================
-# Credentials and HTTP
-# ======================================================================
 
 def _scopes():
-    """Read Blogger OAuth scopes only when required."""
     raw = os.environ.get("TOKEN_JSON", "").strip()
-
     if raw:
         try:
-            parsed = json.loads(raw)
-            return parsed.get(
-                "scopes",
-                ["https://www.googleapis.com/auth/blogger"],
+            return json.loads(raw).get(
+                "scopes", ["https://www.googleapis.com/auth/blogger"]
             )
         except Exception:
             pass
-
     return ["https://www.googleapis.com/auth/blogger"]
 
-def _session():
-    """Create one retry-enabled HTTP session."""
-    session = requests.Session()
 
+# ----------------------------------------------------------------------
+# جلسة HTTP
+# ----------------------------------------------------------------------
+def _session():
+    s = requests.Session()
     retry = Retry(
         total=4,
-        connect=4,
-        read=4,
-        status=4,
         backoff_factor=1.2,
         status_forcelist=(408, 429, 500, 502, 503, 504),
         allowed_methods=frozenset(["GET"]),
         raise_on_status=False,
     )
+    s.mount("https://", HTTPAdapter(max_retries=retry, pool_maxsize=10))
+    s.mount("http://", HTTPAdapter(max_retries=retry, pool_maxsize=10))
+    s.headers.update({"User-Agent": "Mozilla/5.0 (compatible; PinBot/2.0)"})
+    return s
 
-    adapter = HTTPAdapter(
-        max_retries=retry,
-        pool_connections=10,
-        pool_maxsize=10,
-    )
-
-    session.mount("https://", adapter)
-    session.mount("http://", adapter)
-
-    session.headers.update(
-        {
-            "User-Agent": (
-                "Mozilla/5.0 "
-                "(compatible; PinterestBeautyPublisher/3.0)"
-            )
-        }
-    )
-
-    return session
 
 HTTP = _session()
 
-# ======================================================================
-# Fonts
-# ======================================================================
 
+# ----------------------------------------------------------------------
+# الخطوط (أولوية Poppins التحريري النظيف)
+# ----------------------------------------------------------------------
 HEAD_PATTERNS = [
-    "fonts/Boldonse*.ttf",
-    "fonts/Poppins-ExtraBold.ttf",
-    "fonts/Poppins-Bold.ttf",
-    "**/Boldonse*.ttf",
-    "**/Poppins-ExtraBold.ttf",
     "**/Poppins-Bold.ttf",
+    "**/Poppins-SemiBold.ttf",
+    "**/Poppins-ExtraBold.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
 ]
-
 BODY_PATTERNS = [
-    "fonts/Poppins-SemiBold.ttf",
-    "fonts/Poppins-Bold.ttf",
-    "fonts/Poppins*.ttf",
     "**/Poppins-SemiBold.ttf",
     "**/Poppins-Bold.ttf",
     "**/Poppins*.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
 ]
-
 _font_cache = {}
 _path_cache = {}
 
-def _find_font(kind):
+
+def _find(kind):
     if kind in _path_cache:
         return _path_cache[kind]
-
-    patterns = HEAD_PATTERNS if kind == "head" else BODY_PATTERNS
-
-    for pattern in patterns:
-        for path in sorted(glob.glob(pattern, recursive=True)):
-            if (
-                os.path.isfile(path)
-                and os.path.getsize(path) > 20000
-            ):
-                log.info("Font [%s] -> %s", kind, path)
-                _path_cache[kind] = path
-                return path
-
-    log.warning(
-        "No custom font found for [%s]; using Pillow fallback",
-        kind,
-    )
+    pats = HEAD_PATTERNS if kind == "head" else BODY_PATTERNS
+    for pat in pats:
+        for p in sorted(glob.glob(pat, recursive=True)):
+            if os.path.isfile(p) and os.path.getsize(p) > 20000:
+                log.info("Font [%s] -> %s", kind, p)
+                _path_cache[kind] = p
+                return p
+    log.warning("no font found for [%s], using Pillow default", kind)
     _path_cache[kind] = None
     return None
 
-def get_font(size=58, kind="body"):
-    size = int(size)
-    key = (kind, size)
 
+def get_font(size=58, kind="body"):
+    key = (kind, int(size))
     if key in _font_cache:
         return _font_cache[key]
-
-    path = _find_font(kind)
-
+    path = _find(kind)
     try:
-        if path:
-            font = ImageFont.truetype(path, size)
-        else:
-            font = ImageFont.load_default(size=size)
+        font = (
+            ImageFont.truetype(path, int(size))
+            if path
+            else ImageFont.load_default(size=int(size))
+        )
     except Exception:
-        font = ImageFont.load_default(size=size)
-
+        font = ImageFont.load_default(size=int(size))
     _font_cache[key] = font
     return font
 
-def wrap_fit(
-    draw,
-    text,
-    max_w,
-    max_lines=2,
-    start=88,
-    min_size=42,
-    kind="head",
-    max_h=230,
-    line_mult=1.20,
-):
-    """
-    Wrap text and shrink the font until it fits the reserved area.
-    Returns: lines, font, line height.
-    """
-    words = str(text).strip().split()
 
+def wrap_fit(draw, text, max_w, max_lines=3, start=66, min_size=26,
+             kind="head", max_h=185, line_mult=1.28):
+    """يقسم النص لأسطر متوازنة ويصغّر الخط تلقائياً ليناسب العرض والارتفاع."""
+    words = str(text).split()
     if not words:
-        font = get_font(min_size, kind)
-        return [""], font, int(min_size * line_mult)
-
+        f = get_font(min_size, kind)
+        return [""], f, int(min_size * line_mult)
     best = None
-
-    for size in range(int(start), int(min_size) - 1, -3):
+    for size in range(int(start), int(min_size) - 1, -2):
         font = get_font(size, kind)
-        lines = []
-        current = ""
-
-        for word in words:
-            candidate = f"{current} {word}".strip()
-
-            if draw.textlength(candidate, font=font) <= max_w:
-                current = candidate
+        lines, cur = [], ""
+        for w in words:
+            test = f"{cur} {w}".strip()
+            if draw.textlength(test, font=font) <= max_w:
+                cur = test
             else:
-                if current:
-                    lines.append(current)
-                current = word
-
-        if current:
-            lines.append(current)
-
-        bbox = draw.textbbox((0, 0), "AG", font=font)
-        glyph_h = max(1, bbox[3] - bbox[1])
-        line_h = max(
-            int(glyph_h * line_mult),
-            int(size * 1.14),
-        )
+                if cur:
+                    lines.append(cur)
+                cur = w
+        if cur:
+            lines.append(cur)
+        bbox = draw.textbbox((0, 0), "Ag", font=font)
+        line_h = max(int((bbox[3] - bbox[1]) * line_mult), int(size * 1.18))
         total_h = line_h * len(lines)
-
         best = (lines, font, line_h)
-
         if (
             len(lines) <= max_lines
             and total_h <= max_h
-            and all(
-                draw.textlength(line, font=font) <= max_w
-                for line in lines
-            )
+            and all(draw.textlength(l, font=font) <= max_w for l in lines)
         ):
             return lines, font, line_h
+    return best
 
-    if best:
-        lines, font, line_h = best
-        return lines[:max_lines], font, line_h
 
-    font = get_font(min_size, kind)
-    return [" ".join(words[:4])], font, int(min_size * line_mult)
-
-# ======================================================================
-# Git
-# ======================================================================
-
+# ----------------------------------------------------------------------
+# Git آمن
+# ----------------------------------------------------------------------
 def _git(*args, quiet=False):
-    try:
-        result = subprocess.run(
-            ["git", *args],
-            capture_output=True,
-            text=True,
-            timeout=300,
-            check=False,
-        )
-    except Exception as exc:
-        log.error("git command failed to start: %s", exc)
-        return 1, str(exc)
+    r = subprocess.run(
+        ["git", *args], capture_output=True, text=True, timeout=300
+    )
+    if r.returncode != 0 and not quiet:
+        log.debug("git %s -> %s", " ".join(args), (r.stderr or "").strip()[:300])
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
 
-    output = (result.stdout or "") + (result.stderr or "")
-
-    if result.returncode != 0 and not quiet:
-        log.debug(
-            "git %s -> %s",
-            " ".join(args),
-            output.strip()[:400],
-        )
-
-    return result.returncode, output
 
 def git_push(paths, message):
-    """
-    Commit selected paths, pull with rebase and push.
-
-    Returns True if there was nothing to commit or if the push succeeded.
-    """
     if DRY_RUN:
         log.info("[DRY_RUN] skipping git push: %s", message)
         return True
-
-    paths = [path for path in paths if os.path.exists(path)]
-
+    paths = [p for p in paths if os.path.exists(p)]
     if not paths:
-        log.info("No existing paths to push")
         return True
-
     _git("config", "user.email", "action@github.com")
     _git("config", "user.name", "Bot")
     _git("add", "--", *paths)
-
     if _git("diff", "--cached", "--quiet", quiet=True)[0] == 0:
-        log.info("Nothing new to commit: %s", message)
+        log.info("nothing new to commit (%s)", message)
         return True
-
-    commit_code, _ = _git("commit", "-m", message)
-
-    if commit_code != 0:
-        log.error("Could not create git commit: %s", message)
-        return False
-
+    _git("commit", "-m", message)
     for attempt in range(1, 4):
-        pull_code, _ = _git(
-            "pull",
-            "--rebase",
-            "--autostash",
-            "origin",
-            GITHUB_BRANCH,
-        )
-
-        if pull_code == 0:
-            push_code, _ = _git(
-                "push",
-                "origin",
-                f"HEAD:{GITHUB_BRANCH}",
-            )
-
-            if push_code == 0:
-                log.info("Pushed: %s", message)
+        if _git("pull", "--rebase", "--autostash", "origin", GITHUB_BRANCH)[0] == 0:
+            if _git("push", "origin", f"HEAD:{GITHUB_BRANCH}")[0] == 0:
+                log.info("pushed: %s", message)
                 return True
-
-        log.warning(
-            "git push attempt %d failed; retrying",
-            attempt,
-        )
+        log.warning("git push attempt %d failed, retrying...", attempt)
         time.sleep(5 * attempt)
-
     log.error("git push failed after 3 attempts")
     return False
 
-# ======================================================================
-# Product CSV
-# ======================================================================
 
+# ----------------------------------------------------------------------
+# ملف المنتجات
+# ----------------------------------------------------------------------
 def load_products():
-    dataframe = None
-
-    for encoding in (
-        "utf-8-sig",
-        "utf-8",
-        "cp1252",
-        "cp1256",
-        "latin1",
-    ):
+    df = None
+    for enc in ("utf-8-sig", "cp1252", "cp1256", "latin1"):
         try:
-            dataframe = pd.read_csv(
-                "products.csv",
-                dtype=str,
-                keep_default_na=False,
-                encoding=encoding,
+            df = pd.read_csv(
+                "products.csv", dtype=str, keep_default_na=False, encoding=enc
             )
             break
         except UnicodeDecodeError:
             continue
+    if df is None:
+        raise RuntimeError("cannot decode products.csv")
+    for c in PRODUCT_COLS:
+        if c not in df.columns:
+            df[c] = ""
+    others = [c for c in df.columns if c not in PRODUCT_COLS]
+    return df[PRODUCT_COLS + others]
 
-    if dataframe is None:
-        raise RuntimeError("Cannot decode products.csv")
 
-    for column in PRODUCT_COLS:
-        if column not in dataframe.columns:
-            dataframe[column] = ""
-
-    other_columns = [
-        column
-        for column in dataframe.columns
-        if column not in PRODUCT_COLS
-    ]
-
-    return dataframe[PRODUCT_COLS + other_columns]
-
-def _stage(value):
+def _stage(v):
     try:
-        return int(float(str(value).strip() or 0))
+        return int(float(str(v).strip() or 0))
     except Exception:
         return 0
 
-ASIN_RE = re.compile(
-    r"/(?:dp|gp/product|product)/([A-Z0-9]{10})",
-    re.I,
-)
+
+ASIN_RE = re.compile(r"/(?:dp|gp/product|product)/([A-Z0-9]{10})", re.I)
+
 
 def product_id(link):
-    """Return the Amazon ASIN or a stable link-based identifier."""
-    value = str(link).strip()
-    match = ASIN_RE.search(value)
+    s = str(link).strip()
+    m = ASIN_RE.search(s)
+    if m:
+        return m.group(1).upper()
+    tail = s.rstrip("/").split("/")[-1].split("?")[0]
+    clean = re.sub(r"[^A-Za-z0-9]", "", tail)[:20]
+    return clean or ("i" + hashlib.md5(s.encode()).hexdigest()[:8])
 
-    if match:
-        return match.group(1).upper()
-
-    tail = value.rstrip("/").split("/")[-1].split("?")[0]
-    cleaned = re.sub(r"[^A-Za-z0-9]", "", tail)[:20]
-
-    if cleaned:
-        return cleaned
-
-    return "i" + hashlib.md5(value.encode("utf-8")).hexdigest()[:8]
 
 def save_progress(link, stage, last_posted):
-    """Update only the matching product row."""
     if DRY_RUN:
         log.info("[DRY_RUN] skipping save_progress")
         return
-
-    _git(
-        "pull",
-        "--rebase",
-        "--autostash",
-        "origin",
-        GITHUB_BRANCH,
-    )
-
-    dataframe = load_products()
-    link_value = str(link).strip()
-
-    mask = dataframe["amazon_link"].str.strip() == link_value
-
+    _git("pull", "--rebase", "--autostash", "origin", GITHUB_BRANCH)
+    df = load_products()
+    mask = df["amazon_link"].str.strip() == str(link).strip()
     if not mask.any():
-        log.warning("Product row not found for %s", link_value)
+        log.warning("product row not found for %s", link)
         return
+    df.loc[mask, "stage"] = str(stage)
+    df.loc[mask, "last_posted"] = last_posted
+    tmp = "products.csv.tmp"
+    df.to_csv(tmp, index=False, encoding="utf-8")
+    shutil.move(tmp, "products.csv")
+    git_push(["products.csv"], f"Update progress: {product_id(link)} -> stage {stage}")
 
-    dataframe.loc[mask, "stage"] = str(stage)
-    dataframe.loc[mask, "last_posted"] = last_posted
 
-    temporary_path = "products.csv.tmp"
-
-    dataframe.to_csv(
-        temporary_path,
-        index=False,
-        encoding="utf-8",
-    )
-
-    shutil.move(temporary_path, "products.csv")
-
-    git_push(
-        ["products.csv"],
-        f"Update progress: {product_id(link)} -> stage {stage}",
-    )
-
-# ======================================================================
+# ----------------------------------------------------------------------
 # Blogger
-# ======================================================================
-
+# ----------------------------------------------------------------------
 def get_blogger_service():
-    credentials = None
+    creds = None
     scopes = _scopes()
-    token_json = os.environ.get("TOKEN_JSON", "").strip()
-
-    if token_json:
-        credentials = Credentials.from_authorized_user_info(
-            json.loads(token_json),
-            scopes,
-        )
+    token_env = os.environ.get("TOKEN_JSON", "").strip()
+    if token_env:
+        creds = Credentials.from_authorized_user_info(json.loads(token_env), scopes)
     elif os.path.exists("token.json"):
-        credentials = Credentials.from_authorized_user_file(
-            "token.json",
-            scopes,
-        )
-
-    if not credentials or not credentials.valid:
-        if (
-            credentials
-            and credentials.expired
-            and credentials.refresh_token
-        ):
-            credentials.refresh(Request())
-
-            if not token_json and os.path.exists("token.json"):
-                with open(
-                    "token.json",
-                    "w",
-                    encoding="utf-8",
-                ) as token_file:
-                    token_file.write(credentials.to_json())
+        creds = Credentials.from_authorized_user_file("token.json", scopes)
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+            if not token_env and os.path.exists("token.json"):
+                with open("token.json", "w") as fh:
+                    fh.write(creds.to_json())
         else:
-            raise RuntimeError("TOKEN_JSON is invalid or missing")
+            raise RuntimeError("TOKEN_JSON invalid or missing!")
+    return build("blogger", "v3", credentials=creds, cache_discovery=False)
 
-    return build(
-        "blogger",
-        "v3",
-        credentials=credentials,
-        cache_discovery=False,
-    )
 
-# ======================================================================
-# Model calls and JSON handling
-# ======================================================================
-
+# ----------------------------------------------------------------------
+# JSON
+# ----------------------------------------------------------------------
 def _parse_json(raw):
-    text = re.sub(
-        r"^```(?:json)?|```$",
-        "",
-        str(raw).strip(),
-        flags=re.M,
-    ).strip()
-
+    txt = re.sub(r"^```(?:json)?|```$", "", str(raw).strip(), flags=re.M).strip()
     try:
-        return json.loads(text)
+        return json.loads(txt)
     except Exception:
         pass
-
-    depth = 0
-    start = None
-    inside_string = False
-    escaped = False
-
-    for index, character in enumerate(text):
-        if escaped:
-            escaped = False
-            continue
-
-        if character == "\\" and inside_string:
-            escaped = True
-            continue
-
-        if character == '"':
-            inside_string = not inside_string
-            continue
-
-        if inside_string:
-            continue
-
-        if character == "{":
+    depth, start = 0, None
+    for i, ch in enumerate(txt):
+        if ch == "{":
             if depth == 0:
-                start = index
+                start = i
             depth += 1
-
-        elif character == "}":
+        elif ch == "}":
             depth -= 1
-
             if depth == 0 and start is not None:
-                candidate = text[start:index + 1]
-
                 try:
-                    return json.loads(candidate)
+                    return json.loads(txt[start : i + 1])
                 except Exception:
                     start = None
+    raise ValueError("model did not return valid JSON")
 
-    raise ValueError("Model did not return valid JSON")
 
 def _gen(models, contents, want_json=True, tries=2):
-    config = None
-
-    if want_json:
-        config = types.GenerateContentConfig(
-            response_mime_type="application/json"
-        )
-
-    last_error = None
-
+    cfg = (
+        types.GenerateContentConfig(response_mime_type="application/json")
+        if want_json
+        else None
+    )
+    last = None
     for attempt in range(tries):
         for model in models:
             try:
-                response = client.models.generate_content(
-                    model=model,
-                    contents=contents,
-                    config=config,
+                r = client.models.generate_content(
+                    model=model, contents=contents, config=cfg
                 )
-
-                if want_json:
-                    return _parse_json(response.text)
-
-                return response.text
-
-            except Exception as exc:
-                last_error = exc
-                log.warning(
-                    "Model %s failed: %s",
-                    model,
-                    str(exc)[:180],
-                )
-
+                return _parse_json(r.text) if want_json else r.text
+            except Exception as e:
+                last = e
+                log.warning("model %s failed: %s", model, str(e)[:160])
         time.sleep(3 + attempt * 5)
+    raise RuntimeError(f"all models failed: {last}")
 
-    raise RuntimeError(f"All models failed: {last_error}")
 
-def safe_get(mapping, key, default=""):
-    value = mapping.get(key, default)
-
-    if value is None:
+def safe_get(d, key, default=""):
+    v = d.get(key, default)
+    if v is None or (isinstance(v, str) and not v.strip()):
         return default
+    return v
 
-    if isinstance(value, str) and not value.strip():
-        return default
 
-    return value
-
-# ======================================================================
-# Copy safety
-# ======================================================================
-
-UNSAFE_CLAIM_PATTERNS = [
-    r"\bcure[sd]?\b",
-    r"\bheal(?:s|ed|ing)?\b",
-    r"\btreat(?:s|ed|ment|ing)?\b",
-    r"\brepair(?:s|ed|ing)?\b",
-    r"\breverse(?:s|d)?\b",
-    r"\banti[\s-]?aging\b",
-    r"\bclinically proven\b",
-    r"\bdermatologist approved\b",
-    r"\bdoctor approved\b",
-    r"\bguaranteed\b",
-    r"\binstant results?\b",
-    r"\bpermanent results?\b",
-    r"\bmiracle\b",
-    r"\beliminate[sd]?\b",
-    r"\bmedical grade\b",
-    r"\bbefore and after\b",
-]
-
-GENERIC_OVERLAYS = {
-    "YOU NEED THIS",
-    "MUST HAVE",
-    "GAME CHANGER",
-    "BUY THIS NOW",
-    "YOU NEED TO SEE THIS",
-    "WORTH A LOOK",
-    "SEE WHY IT WORKS",
-}
-
-SAFE_OVERLAY_FALLBACKS = {
-    1: "A CLOSER LOOK",
-    2: "IS IT WORTH IT",
-    3: "SMART BUYER GUIDE",
-}
-
-def _normalise_claim_text(text):
-    value = str(text or "").upper()
-    value = value.replace("–", "-").replace("—", "-")
-    value = re.sub(r"\s+", " ", value).strip()
-    return value
-
-def _extract_numeric_tokens(text):
-    """
-    Extract numbers, percentages, durations and SPF-style tokens.
-
-    Examples:
-    10
-    10-HOUR
-    24H
-    SPF 50
-    30%
-    """
-    value = _normalise_claim_text(text)
-
-    return re.findall(
-        r"\b(?:SPF\s*)?\d+(?:\.\d+)?(?:\s*%|[-\s]?(?:H|HR|HOUR|HOURS|X))?\b",
-        value,
-        flags=re.I,
-    )
-
-def _claim_is_supported(text, verified_features):
-    """
-    Reject medical language and reject numerical claims unless the same
-    number appears in verified product features.
-    """
-    value = str(text or "")
-    facts = str(verified_features or "")
-
-    for pattern in UNSAFE_CLAIM_PATTERNS:
-        if re.search(pattern, value, flags=re.I):
-            return False
-
-    claim_numbers = _extract_numeric_tokens(value)
-
-    if claim_numbers:
-        normalised_facts = re.sub(
-            r"[^A-Z0-9%]+",
-            "",
-            _normalise_claim_text(facts),
-        )
-
-        for token in claim_numbers:
-            normalised_token = re.sub(
-                r"[^A-Z0-9%]+",
-                "",
-                _normalise_claim_text(token),
-            )
-
-            digits = "".join(re.findall(r"\d+", normalised_token))
-
-            if normalised_token in normalised_facts:
-                continue
-
-            if digits and digits in normalised_facts:
-                continue
-
-            return False
-
-    return True
-
-def clean_overlay_text(text, stage, verified_features=""):
-    """
-    Create a safe overlay with no punctuation and no more than four words.
-    """
-    value = _normalise_claim_text(text)
-    value = re.sub(r"[^A-Z0-9 &'/-]", "", value)
-    value = re.sub(r"\s+", " ", value).strip(" -/")
-
-    if (
-        not value
-        or value in GENERIC_OVERLAYS
-        or not _claim_is_supported(value, verified_features)
-    ):
-        return SAFE_OVERLAY_FALLBACKS.get(
-            stage,
-            "A CLOSER LOOK",
-        )
-
-    words = value.split()[:4]
-    value = " ".join(words)
-
-    if len(value) > 26:
-        while len(value) > 26 and len(words) > 2:
-            words.pop()
-            value = " ".join(words)
-
-    if len(value) > 26:
-        value = value[:26].rsplit(" ", 1)[0].strip()
-
-    return value or SAFE_OVERLAY_FALLBACKS.get(
-        stage,
-        "A CLOSER LOOK",
-    )
-
-def clean_micro_text(text, verified_features=""):
-    """
-    Keep the secondary benefit only when it is concise and claim-safe.
-
-    An empty result is intentional. It is better to omit a secondary line
-    than publish an unsupported promise.
-    """
-    value = _normalise_claim_text(text)
-    value = re.sub(r"[^A-Z0-9 &'/-]", "", value)
-    value = re.sub(r"\s+", " ", value).strip(" -/")
-
-    if not value:
-        return ""
-
-    if not _claim_is_supported(value, verified_features):
-        return ""
-
-    words = value.split()[:4]
-    value = " ".join(words)
-
-    if len(value) > 24:
-        while len(value) > 24 and len(words) > 2:
-            words.pop()
-            value = " ".join(words)
-
-    if len(value) > 24:
-        return ""
-
-    return value
-
-def _cut(text, limit):
-    value = re.sub(r"\s+", " ", str(text or "")).strip()
-
-    if len(value) <= limit:
-        return value
-
-    shortened = value[:limit].rsplit(" ", 1)[0]
-    return shortened.rstrip(",;:- ")
-
-# ======================================================================
-# Pinterest and blog copy
-# ======================================================================
-
-def run_council_and_generate_content(
-    product_name,
-    stage,
-    features="",
-):
+# ----------------------------------------------------------------------
+# المجلس: توليد نصوص تحريرية مخصصة ومقنعة لكل منتج
+# ----------------------------------------------------------------------
+def run_council_and_generate_content(product_name, stage, features=""):
     stage_focus = {
         1: (
-            "STAGE 1: PROBLEM-TO-SOLUTION DISCOVERY. "
-            "Address a common category frustration without promising "
-            "a guaranteed result."
+            "STAGE 1 (Day 0): PROBLEM-TO-SOLUTION HOOK. "
+            "Hit an urgent beauty/hair/skin frustration and position "
+            "this product as the effortless at-home fix."
         ),
         2: (
-            "STAGE 2: HONEST RESEARCH-BASED BREAKDOWN. "
-            "Explain who the product may suit, one reasonable benefit, "
-            "one minor drawback and whether it deserves consideration."
+            "STAGE 2 (Day 10): HONEST RESEARCH-BASED BREAKDOWN. "
+            "Pros, cons, who it suits, and 'Is it worth the price?' "
+            "Written as a research summary, NOT as a first-hand test."
         ),
         3: (
-            "STAGE 3: SMART BUYER COMPARISON. "
-            "Compare the buying approach with common alternatives "
-            "without inventing prices or specifications."
+            "STAGE 3 (Day 20): SMART BUYER COMPARISON. "
+            "Compare against salon visits or cheaper alternatives "
+            "with a scannable HTML comparison table."
         ),
     }
-
-    verified_facts = (
-        str(features).strip()
-        if str(features).strip()
-        else "NONE"
-    )
-
+    facts = features.strip() if features and features.strip() else "NONE"
     prompt = (
-        "Act as a Pinterest search strategist, direct-response editor, "
-        "affiliate compliance reviewer and mobile content designer.\n\n"
-
-        f"PRODUCT: {product_name}\n"
-        f"PHASE: {stage_focus[stage]}\n"
-        f"VERIFIED PRODUCT FACTS: {verified_facts}\n\n"
-
-        "TRUTH AND COMPLIANCE RULES:\n"
-        "1. Use only VERIFIED PRODUCT FACTS plus safe general knowledge "
-        "about the broad product category.\n"
-        "2. Never invent specifications, ingredients, prices, awards, "
-        "percentages, durations, SPF values, review counts or ratings.\n"
-        "3. Never use first-hand claims such as I tried, we tested, "
-        "my results or our results.\n"
-        "4. Never write medical, healing, treatment, anti-aging, "
-        "clinical or before-and-after claims.\n"
-        "5. A numerical statement may appear only when it is written "
-        "verbatim in VERIFIED PRODUCT FACTS.\n"
-        "6. Do not call the product a best seller, top rated or "
-        "dermatologist approved.\n"
-        "7. If facts are NONE, use neutral discovery language.\n\n"
-
-        "PINTEREST COPY RULES:\n"
-        "- pinterest_keyword: one natural 3-5 word search phrase.\n"
-        "- pinterest_viral_title: max 85 characters. Start naturally "
-        "with the search phrase. Do not use clickbait.\n"
-        "- pinterest_hook_description: max 420 characters. Explain what "
-        "the reader will learn and finish with a soft invitation.\n"
-        "- overlay_text: 2-4 short words, uppercase, max 26 characters. "
-        "It must be readable on two lines or fewer. Avoid YOU NEED THIS, "
-        "MUST HAVE, GAME CHANGER and BUY NOW.\n"
-        "- micro_benefit: optional, 2-4 words, uppercase, max 24 "
-        "characters. Return an empty string unless it is directly "
-        "supported by VERIFIED PRODUCT FACTS.\n"
-        "- bg_query: 2-4 words describing only a neutral luxury texture, "
-        "such as cream satin texture, beige stone texture, rose gradient "
-        "or champagne bokeh. Never request food, rooms, desks, stationery, "
-        "people, hands, flowers, watches, cups or other products.\n\n"
-
-        f"Create exactly {PIN_VARIANTS} pin_variants. Each variant must "
-        "use a different editorial angle: discovery, honest evaluation "
-        "or smart buyer guidance. Each item requires overlay_text, "
-        "micro_benefit, pin_title, pin_description and bg_query.\n\n"
-
-        "BLOG RULES:\n"
-        "- value_anchor: one factual reason to check current Amazon "
-        "availability or options. Do not imply a discount.\n"
-        "- quick_verdict_who: who may find the product relevant.\n"
-        "- quick_verdict_pro: one fact-supported positive point.\n"
-        "- quick_verdict_con: one honest minor limitation.\n"
-        "- part1_html: mobile-first inline HTML containing three concise "
-        "considerations and who it may suit.\n"
-        "- part2_html: mobile-first inline HTML containing either two "
-        "buyer questions or a comparison table. No scripts or images.\n\n"
-
-        "Return only valid JSON with these keys:\n"
-        "council_summary, bg_query, pinterest_keyword, "
-        "pinterest_viral_title, pinterest_hook_description, "
-        "value_anchor, quick_verdict_who, quick_verdict_pro, "
-        "quick_verdict_con, part1_html, part2_html, overlay_text, "
-        "micro_benefit, pin_variants, category.\n\n"
-
-        "category must be exactly one of: luxury_skincare, hair_devices, "
-        "lip_care, makeup_tools."
+        "Simulate a closed-door war room council of 8 Pinterest-to-Amazon "
+        "Luxury Beauty Editors & Conversion Copywriters. 100% of traffic comes "
+        "from Pinterest feeds and Pinterest search. Every visual headline must "
+        "read like a polished Allure/Sephora/Byrdie editorial pin — NEVER like "
+        "a generic spam template.\n"
+        f"Product: {product_name}\nPhase: {stage_focus[stage]}\n"
+        f"VERIFIED PRODUCT FACTS: {facts}\n"
+        "ABSOLUTE TRUTH RULES (violations get the account banned): use ONLY "
+        "the verified facts above plus widely known general knowledge of the "
+        "product category. NEVER invent specs, ingredients, percentages, "
+        "prices, clinical results or awards. NEVER write 'tested', 'I tried', "
+        "'we tested', 'my results' or any first-hand experience. NEVER use "
+        "star ratings, review counts, 'best seller' or 'rated' claims. "
+        "NEVER use medical, anti-aging or before/after claims. If facts are "
+        "NONE, keep claims general and benefit-led.\n"
+        "Council Roles & Strict Rules:\n"
+        "- [Sam - Pinterest Search]: Extracts 1 core 3-5 word phrase that "
+        "Pinterest users type into Pinterest search.\n"
+        "- [Devil's Advocate - Trust]: Enforces the truth rules above and "
+        "adds 1 honest minor con to build buyer trust.\n"
+        "- [Lazy US Pinterest Shopper]: Writes a scroll-stopping title "
+        "(max 85 chars: search phrase + curiosity/benefit hook).\n"
+        "- [Art Director]: Selects a 2-4 word Pixabay neutral studio texture "
+        "query (e.g. 'white marble texture', 'cream linen fabric', "
+        "'beige plaster wall'). NEVER query bright colors, neon, food, "
+        "tables, flowers, watches, people or objects.\n"
+        "- [Pin Strategist]: Creates exactly "
+        f"{PIN_VARIANTS} DIFFERENT pin variants for the same product. Each "
+        "variant has:\n"
+        "  * eyebrow (2-3 words UPPERCASE specific to THIS product, e.g. "
+        "'SPF 50+ SKINCARE' or 'SHEER LIP CARE', NEVER 'LUXURY BEAUTY PICK'),\n"
+        "  * overlay_text (4-6 words in Title Case that naturally wrap into "
+        "2 balanced editorial lines, 24-40 chars, specific to THIS product's "
+        "unique benefit or intrigue — e.g. '10-Hour Moisture With SPF 50+' or "
+        "'Is This Sheer Lip Balm Worth It?'. NEVER write generic clichés like "
+        "'Dry Lips Fix' or 'Stop Dry Skin'),\n"
+        "  * pin_bullets (list of exactly 3 short concrete highlights from "
+        "verified facts, 2-4 words each, max 24 chars, Title Case, e.g. "
+        "['Broad-Spectrum SPF 25', 'Deep Moisture Lock', 'Smooth Satin Finish']),\n"
+        "  * micro_benefit (2-4 words UPPERCASE, max 24 chars),\n"
+        "  * cta_text (3-4 words UPPERCASE varied CTA, e.g. 'READ FULL "
+        "BREAKDOWN', 'CHECK PROS AND CONS', 'SEE SHADES AND PRICE'),\n"
+        "  * pin_title (max 95 chars, starts with the search phrase),\n"
+        "  * pin_description (max 450 chars, natural sentences, NO hashtags),\n"
+        "  * bg_query (2-4 words neutral studio texture query).\n"
+        "- [Emma & David - Direct-Response Copywriters]: Write a punchy "
+        "blog intro (max 300 chars, NO hashtags), Quick Verdict box, and a "
+        "1-line value_anchor.\n"
+        "- [Lucas - Amazon Conversion Closer]: Writes scannable mobile-first "
+        "HTML blocks (part1_html: 3 benefit bullets + who needs it; part2_html: "
+        "comparison table or 2 buyer Q&As). Inline CSS only, no <script>.\n"
+        "Return ONLY valid JSON with keys: council_summary, bg_query, "
+        "pinterest_keyword, pinterest_viral_title, pinterest_hook_description, "
+        "value_anchor, quick_verdict_who, quick_verdict_pro, quick_verdict_con, "
+        "part1_html, part2_html, eyebrow, overlay_text, micro_benefit, "
+        "pin_bullets (list of 3 strings), cta_text, pin_variants (list), "
+        "category (one of: luxury_skincare, hair_devices, lip_care, makeup_tools)."
     )
-
     data = _gen(TEXT_MODELS, prompt)
 
     data.setdefault("council_summary", "")
-
-    data["pinterest_keyword"] = safe_get(
-        data,
-        "pinterest_keyword",
-        product_name,
-    )
-
+    data["pinterest_keyword"] = safe_get(data, "pinterest_keyword", product_name)
     data["pinterest_viral_title"] = safe_get(
-        data,
-        "pinterest_viral_title",
-        f"{product_name}: A closer look",
+        data, "pinterest_viral_title", product_name
     )
-
     data["pinterest_hook_description"] = safe_get(
         data,
         "pinterest_hook_description",
-        (
-            f"A practical look at {product_name}, what to consider "
-            "and who it may suit. See the details before deciding."
-        ),
+        f"A closer look at the {product_name} and who it really suits.",
     )
-
-    data["bg_query"] = safe_get(
-        data,
-        "bg_query",
-        "cream satin texture",
-    )
-
+    data["bg_query"] = safe_get(data, "bg_query", "cream linen texture")
+    data["eyebrow"] = safe_get(data, "eyebrow", "BEAUTY EDIT")
     data["overlay_text"] = safe_get(
-        data,
-        "overlay_text",
-        SAFE_OVERLAY_FALLBACKS.get(stage, "A CLOSER LOOK"),
+        data, "overlay_text", f"A Closer Look at {product_name[:22]}"
     )
-
-    data["micro_benefit"] = safe_get(
-        data,
-        "micro_benefit",
-        "",
-    )
-
-    data["part1_html"] = safe_get(
-        data,
-        "part1_html",
-        "",
-    )
-
-    data["part2_html"] = safe_get(
-        data,
-        "part2_html",
-        "",
-    )
-
-    for key in (
-        "value_anchor",
-        "quick_verdict_who",
-        "quick_verdict_pro",
-        "quick_verdict_con",
-    ):
-        data[key] = safe_get(data, key, "")
-
-    category = str(
-        safe_get(data, "category", "luxury_skincare")
-    ).lower().strip()
-
-    if category not in BOARDS:
-        category = "luxury_skincare"
-
-    data["category"] = category
-    data["_verified_features"] = verified_facts
-    data["_stage"] = stage
-
+    data["micro_benefit"] = safe_get(data, "micro_benefit", "")
+    data["cta_text"] = safe_get(data, "cta_text", "READ FULL BREAKDOWN")
+    data["pin_bullets"] = data.get("pin_bullets") or []
+    data["part1_html"] = safe_get(data, "part1_html", "")
+    data["part2_html"] = safe_get(data, "part2_html", "")
+    for k in ("value_anchor", "quick_verdict_who", "quick_verdict_pro",
+              "quick_verdict_con"):
+        data[k] = safe_get(data, k, "")
+    cat = str(safe_get(data, "category", "luxury_skincare")).lower().strip()
+    data["category"] = cat if cat in BOARDS else "luxury_skincare"
     return data
 
-def build_variants(data, default_query):
-    """Validate and prepare all pin variants."""
-    output = []
-    verified_features = data.get("_verified_features", "")
-    stage = int(data.get("_stage", 1))
 
-    raw_variants = data.get("pin_variants") or []
+def _cut(text, limit):
+    text = re.sub(r"\s+", " ", str(text)).strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0].rstrip(",;:- ")
 
-    for variant in raw_variants[:PIN_VARIANTS]:
-        if not isinstance(variant, dict):
-            continue
 
-        overlay = clean_overlay_text(
-            variant.get("overlay_text")
-            or data.get("overlay_text"),
-            stage,
-            verified_features,
-        )
-
-        micro = clean_micro_text(
-            variant.get("micro_benefit")
-            or data.get("micro_benefit", ""),
-            verified_features,
-        )
-
-        title = _cut(
-            variant.get("pin_title")
-            or data["pinterest_viral_title"],
-            TITLE_LIMIT,
-        )
-
-        description = _cut(
-            variant.get("pin_description")
-            or data["pinterest_hook_description"],
-            DESC_LIMIT,
-        )
-
-        query = str(
-            variant.get("bg_query")
-            or default_query
-            or "cream satin texture"
-        ).strip()
-
-        output.append(
-            {
-                "overlay": overlay,
-                "micro": micro,
-                "title": title,
-                "desc": description,
-                "query": query,
-            }
-        )
-
-    if not output:
-        output.append(
-            {
-                "overlay": clean_overlay_text(
-                    data.get("overlay_text"),
-                    stage,
-                    verified_features,
-                ),
-                "micro": clean_micro_text(
-                    data.get("micro_benefit", ""),
-                    verified_features,
-                ),
-                "title": _cut(
-                    data["pinterest_viral_title"],
-                    TITLE_LIMIT,
-                ),
-                "desc": _cut(
-                    data["pinterest_hook_description"],
-                    DESC_LIMIT,
-                ),
-                "query": str(
-                    default_query or "cream satin texture"
-                ).strip(),
-            }
-        )
-
-    safe_queries = [
-        "cream satin texture",
-        "beige stone texture",
-        "soft rose gradient",
+def _clean_bullets(raw_list, fallback_micro=""):
+    out = []
+    if isinstance(raw_list, list):
+        for item in raw_list[:3]:
+            s = _cut(str(item), 26)
+            if s:
+                out.append(s)
+    defaults = [
+        fallback_micro.title() if fallback_micro else "Daily Beauty Essential",
+        "Clean Elevated Formula",
+        "Worth Checking Before Buying",
     ]
+    while len(out) < 3:
+        out.append(_cut(defaults[len(out)], 26))
+    return out[:3]
 
-    while len(output) < PIN_VARIANTS:
-        duplicate = dict(output[0])
-        duplicate["query"] = safe_queries[len(output) % len(safe_queries)]
-        output.append(duplicate)
 
-    return output[:PIN_VARIANTS]
-
-# ======================================================================
-# Product image processing
-# ======================================================================
-
-def load_image(url, timeout=25):
-    value = str(url or "").strip()
-
-    if not value.startswith(("http://", "https://")):
-        return None
-
-    try:
-        response = HTTP.get(value, timeout=timeout)
-        response.raise_for_status()
-
-        image = Image.open(BytesIO(response.content))
-        image.load()
-
-        return image.convert("RGBA")
-
-    except Exception as exc:
-        log.warning(
-            "Cannot load image %s: %s",
-            value[:80],
-            str(exc)[:150],
+def build_variants(data, default_query):
+    out = []
+    for v in (data.get("pin_variants") or [])[:PIN_VARIANTS]:
+        if isinstance(v, dict) and v.get("overlay_text"):
+            micro = _cut(
+                v.get("micro_benefit") or data.get("micro_benefit", ""), 26
+            ).upper()
+            out.append(
+                {
+                    "eyebrow": _cut(
+                        v.get("eyebrow") or data.get("eyebrow", "BEAUTY EDIT"), 24
+                    ).upper(),
+                    "overlay": _cut(v["overlay_text"], 46),
+                    "micro": micro,
+                    "bullets": _clean_bullets(
+                        v.get("pin_bullets") or data.get("pin_bullets"), micro
+                    ),
+                    "cta": _cut(
+                        v.get("cta_text") or data.get("cta_text", "READ FULL BREAKDOWN"),
+                        24,
+                    ).upper(),
+                    "title": _cut(
+                        v.get("pin_title") or data["pinterest_viral_title"],
+                        TITLE_LIMIT,
+                    ),
+                    "desc": _cut(
+                        v.get("pin_description")
+                        or data["pinterest_hook_description"],
+                        DESC_LIMIT,
+                    ),
+                    "query": str(v.get("bg_query") or default_query).strip(),
+                }
+            )
+    if not out:
+        micro = _cut(data.get("micro_benefit", ""), 26).upper()
+        out.append(
+            {
+                "eyebrow": _cut(data.get("eyebrow", "BEAUTY EDIT"), 24).upper(),
+                "overlay": _cut(data["overlay_text"], 46),
+                "micro": micro,
+                "bullets": _clean_bullets(data.get("pin_bullets"), micro),
+                "cta": _cut(data.get("cta_text", "READ FULL BREAKDOWN"), 24).upper(),
+                "title": _cut(data["pinterest_viral_title"], TITLE_LIMIT),
+                "desc": _cut(data["pinterest_hook_description"], DESC_LIMIT),
+                "query": default_query,
+            }
         )
+    while len(out) < PIN_VARIANTS:
+        base = dict(out[0])
+        base["query"] = f"{base['query']} texture"
+        out.append(base)
+    return out[:PIN_VARIANTS]
+
+
+# ----------------------------------------------------------------------
+# صور المنتج
+# ----------------------------------------------------------------------
+def load_image(url, timeout=25):
+    try:
+        res = HTTP.get(url, timeout=timeout)
+        res.raise_for_status()
+        img = Image.open(BytesIO(res.content))
+        img.load()
+        return img.convert("RGBA")
+    except Exception as e:
+        log.warning("cannot load image %s: %s", str(url)[:70], str(e)[:120])
         return None
 
-def _jpeg_bytes(image, max_side=768):
-    converted = image.convert("RGB")
-    converted.thumbnail((max_side, max_side))
 
-    buffer = BytesIO()
-    converted.save(buffer, "JPEG", quality=85)
+def _jpeg_bytes(img, max_side=768):
+    im = img.convert("RGB")
+    im.thumbnail((max_side, max_side))
+    buf = BytesIO()
+    im.save(buf, "JPEG", quality=85)
+    return buf.getvalue()
 
-    return buffer.getvalue()
 
-def judge_extra_image(main_image, candidate_image):
+def judge_extra_image(main_img, cand_img):
     prompt = (
-        "You are a strict e-commerce photo editor. IMAGE 1 is the "
-        "reference product. IMAGE 2 is a candidate additional image. "
-        "Return only JSON with these keys: same_product, clean_shot, "
-        "different_angle, quality, reason. same_product, clean_shot and "
-        "different_angle must be booleans. quality must be 0-10. Reject "
-        "infographics, text-heavy banners, collages, hands, faces, people, "
-        "size charts, bundles and heavily cropped images."
+        "You are a strict e-commerce photo editor. IMAGE 1 is the reference "
+        "main photo of a product. IMAGE 2 is a candidate extra photo. "
+        "Return ONLY JSON with keys: "
+        "same_product (bool: exactly the same product as image 1), "
+        "clean_shot (bool: product clearly visible, not heavily cropped, on "
+        "a plain or simple background; FALSE for infographics, collages, "
+        "text-heavy banners, size charts, lifestyle photos with a person, "
+        "hands or face, or multi-product bundles), "
+        "different_angle (bool: shows a visibly different angle, side or "
+        "view than image 1), "
+        "quality (number 0-10: sharpness, lighting, usable for a premium "
+        "Pinterest pin), reason (short string)."
     )
-
     parts = [
         prompt,
-        "IMAGE 1:",
-        types.Part.from_bytes(
-            data=_jpeg_bytes(main_image),
-            mime_type="image/jpeg",
-        ),
-        "IMAGE 2:",
-        types.Part.from_bytes(
-            data=_jpeg_bytes(candidate_image),
-            mime_type="image/jpeg",
-        ),
+        "IMAGE 1 (reference):",
+        types.Part.from_bytes(data=_jpeg_bytes(main_img), mime_type="image/jpeg"),
+        "IMAGE 2 (candidate):",
+        types.Part.from_bytes(data=_jpeg_bytes(cand_img), mime_type="image/jpeg"),
     ]
-
     try:
-        return _gen(
-            VISION_MODELS,
-            parts,
-            tries=1,
-        )
-    except Exception as exc:
-        log.warning(
-            "Vision judging failed: %s",
-            str(exc)[:160],
-        )
+        return _gen(VISION_MODELS, parts, tries=1)
+    except Exception as e:
+        log.warning("vision judging failed: %s", str(e)[:140])
         return None
 
+
 def select_product_images(row):
-    """
-    Return the main image and acceptable additional product angles.
-    """
-    main_image = load_image(str(row["image_url"]).strip())
-
-    if main_image is None:
-        raise RuntimeError("Main product image could not be loaded")
-
+    main_raw = load_image(str(row["image_url"]).strip())
+    if main_raw is None:
+        raise RuntimeError("main image could not be loaded")
     accepted = []
-
-    for column in ("image_url_2", "image_url_3"):
-        url = str(row.get(column, "")).strip()
-
-        if not url.startswith(("http://", "https://")):
+    for col in ("image_url_2", "image_url_3"):
+        url = str(row.get(col, "")).strip()
+        if not url.startswith("http"):
             continue
-
-        candidate = load_image(url)
-
-        if candidate is None:
+        img = load_image(url)
+        if img is None:
             continue
-
-        if min(candidate.size) < 400:
-            log.info(
-                "%s rejected because it is too small: %s",
-                column,
-                candidate.size,
-            )
+        if min(img.size) < 400:
+            log.info("  %s rejected: too small %s", col, img.size)
             continue
-
-        verdict = judge_extra_image(
-            main_image,
-            candidate,
-        )
-
+        verdict = judge_extra_image(main_raw, img)
         if not verdict:
             continue
-
         try:
-            quality = float(verdict.get("quality", 0))
+            q = float(verdict.get("quality", 0))
         except Exception:
-            quality = 0.0
-
-        accepted_image = (
+            q = 0.0
+        ok = (
             bool(verdict.get("same_product"))
             and bool(verdict.get("clean_shot"))
             and bool(verdict.get("different_angle"))
-            and quality >= 6.5
+            and q >= 6
         )
-
         log.info(
-            "%s -> %s (quality %.1f): %s",
-            column,
-            "accepted" if accepted_image else "ignored",
-            quality,
-            str(verdict.get("reason", ""))[:100],
+            "  %s -> %s (quality %.1f): %s",
+            col, "ACCEPTED" if ok else "ignored", q,
+            str(verdict.get("reason", ""))[:90],
         )
+        if ok:
+            accepted.append((q, img))
+    accepted.sort(key=lambda x: x[0], reverse=True)
+    return main_raw, [im for _, im in accepted]
 
-        if accepted_image:
-            accepted.append((quality, candidate))
 
-    accepted.sort(
-        key=lambda item: item[0],
-        reverse=True,
-    )
+_REMBG = None
 
-    return main_image, [image for _, image in accepted]
-
-_REMBG_SESSION = None
 
 def _rembg_session():
-    global _REMBG_SESSION
-
-    if _REMBG_SESSION is None:
+    global _REMBG
+    if _REMBG is None:
         try:
-            model_name = os.environ.get(
-                "REMBG_MODEL",
-                "u2net",
-            ).strip()
+            _REMBG = new_session(os.environ.get("REMBG_MODEL", "u2net"))
+        except Exception as e:
+            log.warning("rembg session init failed: %s", str(e)[:120])
+            _REMBG = False
+    return _REMBG or None
 
-            _REMBG_SESSION = new_session(model_name)
-        except Exception as exc:
-            log.warning(
-                "rembg session initialisation failed: %s",
-                str(exc)[:150],
-            )
-            _REMBG_SESSION = False
 
-    return _REMBG_SESSION or None
+def _alpha_fill_ratio(img):
+    hist = img.split()[3].histogram()
+    total = sum(hist) or 1
+    return sum(hist[21:]) / total
 
-def _alpha_fill_ratio(image):
-    histogram = image.split()[3].histogram()
-    total = sum(histogram) or 1
-    return sum(histogram[21:]) / total
 
-def make_cutout(image, check_fill=False):
-    """Remove the background and soften the alpha edge."""
+def make_cutout(img, check_fill=False):
+    """تفريغ الخلفية وتنظيف الشوائب وتنعيم الحواف."""
     try:
-        session = _rembg_session()
-
-        if session:
-            output = remove(image, session=session)
-        else:
-            output = remove(image)
-
-    except Exception as exc:
-        log.warning(
-            "rembg failed: %s",
-            str(exc)[:150],
-        )
-
+        out = remove(img, session=_rembg_session())
+    except Exception as e:
+        log.warning("rembg failed: %s", str(e)[:120])
         if check_fill:
             return None
-
-        output = image
-
-    output = output.convert("RGBA")
-
-    if check_fill and _alpha_fill_ratio(output) < 0.04:
-        log.info("Cutout rejected because it is nearly empty")
+        out = img
+    out = out.convert("RGBA")
+    if check_fill and _alpha_fill_ratio(out) < 0.04:
+        log.info("  cutout rejected: almost empty")
         return None
+    r, g, b, a = out.split()
+    a = a.point(lambda p: 0 if p < 46 else p).filter(ImageFilter.GaussianBlur(0.5))
+    out = Image.merge("RGBA", (r, g, b, a))
+    bbox = out.getbbox()
+    return out.crop(bbox) if bbox else out
 
-    red, green, blue, alpha = output.split()
 
-    alpha = alpha.point(
-        lambda value: 0 if value < 24 else value
-    )
-    alpha = alpha.filter(
-        ImageFilter.GaussianBlur(0.55)
-    )
-
-    output = Image.merge(
-        "RGBA",
-        (red, green, blue, alpha),
-    )
-
-    bounding_box = output.getbbox()
-
-    if bounding_box:
-        output = output.crop(bounding_box)
-
-    return output
-
-def build_cutouts(main_image, extra_images):
-    main_cutout = make_cutout(main_image)
-
-    cutouts = [
-        main_cutout if main_cutout is not None else main_image
-    ]
-
-    for image in extra_images:
-        cutout = make_cutout(
-            image,
-            check_fill=True,
-        )
-
-        if cutout is not None:
-            cutouts.append(cutout)
-
+def build_cutouts(main_raw, extras_raw):
+    main_cut = make_cutout(main_raw)
+    cutouts = [main_cut if main_cut is not None else main_raw]
+    for e in extras_raw:
+        c = make_cutout(e, check_fill=True)
+        if c is not None:
+            cutouts.append(c)
     return cutouts
 
-def pick_mode(extra_count, stage, variant):
-    """
-    Choose product composition.
 
-    Multiple product angles are used conservatively. A single hero image
-    remains the default because it is easier to understand in the feed.
-    """
-    if extra_count <= 0:
-        return "single"
-
-    options = ["single", "duo", "alt"]
-    mode = options[(stage + variant - 1) % len(options)]
-
-    if mode == "alt" and extra_count < 1:
-        return "single"
-
+def pick_mode(n_extras, stage, variant):
+    mode = ["single", "duo", "trio"][(stage - 1 + variant) % 3]
+    if mode == "duo" and n_extras < 1:
+        mode = "single"
+    if mode == "trio":
+        mode = "trio" if n_extras >= 2 else ("alt" if n_extras == 1 else "single")
     return mode
 
+
 def compose_product(cutouts, mode):
-    main_image = cutouts[0]
-    extra_images = cutouts[1:]
-
-    if mode == "single" or not extra_images:
-        return main_image
-
+    main, extras = cutouts[0], cutouts[1:]
+    if mode == "single" or not extras:
+        return main
     if mode == "alt":
-        return extra_images[0]
-
-    width = 900
-    height = 760
-
-    layer = Image.new(
-        "RGBA",
-        (width, height),
-        (0, 0, 0, 0),
-    )
-
-    resampling = Image.Resampling.LANCZOS
-
-    secondary = ImageOps.contain(
-        extra_images[0],
-        (390, 520),
-        resampling,
-    )
-
-    primary = ImageOps.contain(
-        main_image,
-        (570, 720),
-        resampling,
-    )
-
-    secondary_x = width - secondary.width
-    secondary_y = height - secondary.height
-
-    primary_x = 0
-    primary_y = height - primary.height
-
-    layer.alpha_composite(
-        secondary,
-        (secondary_x, secondary_y),
-    )
-
-    layer.alpha_composite(
-        primary,
-        (primary_x, primary_y),
-    )
-
-    bounding_box = layer.getbbox()
-
-    if bounding_box:
-        return layer.crop(bounding_box)
-
-    return layer
-
-# ======================================================================
-# Colour handling
-# ======================================================================
-
-def _clamp(value):
-    return max(0, min(255, int(value)))
-
-def _mix_colour(colour_a, colour_b, amount):
-    amount = max(0.0, min(1.0, float(amount)))
-
-    return tuple(
-        _clamp(
-            colour_a[index] * (1.0 - amount)
-            + colour_b[index] * amount
-        )
-        for index in range(3)
-    )
-
-def _adjust_lightness(rgb, lightness):
-    red, green, blue = [
-        component / 255.0
-        for component in rgb
-    ]
-
-    hue, current_lightness, saturation = colorsys.rgb_to_hls(
-        red,
-        green,
-        blue,
-    )
-
-    new_red, new_green, new_blue = colorsys.hls_to_rgb(
-        hue,
-        max(0.0, min(1.0, lightness)),
-        saturation,
-    )
-
-    return (
-        _clamp(new_red * 255),
-        _clamp(new_green * 255),
-        _clamp(new_blue * 255),
-    )
-
-def _normalise_product_colour(rgb):
-    """
-    Prevent extremely dark, grey or neon product colours from producing
-    unattractive backgrounds.
-    """
-    red, green, blue = [
-        component / 255.0
-        for component in rgb
-    ]
-
-    hue, lightness, saturation = colorsys.rgb_to_hls(
-        red,
-        green,
-        blue,
-    )
-
-    saturation = max(0.16, min(0.55, saturation))
-    lightness = max(0.32, min(0.62, lightness))
-
-    red, green, blue = colorsys.hls_to_rgb(
-        hue,
-        lightness,
-        saturation,
-    )
-
-    return (
-        _clamp(red * 255),
-        _clamp(green * 255),
-        _clamp(blue * 255),
-    )
-
-def _dominant_colour(image, default=(166, 126, 112)):
-    """
-    Estimate a useful product colour while ignoring transparent, nearly
-    white and nearly black pixels.
-    """
-    try:
-        small = image.convert("RGBA")
-        small.thumbnail((72, 72))
-
-        candidates = []
-
-        for red, green, blue, alpha in small.getdata():
-            if alpha < 80:
-                continue
-
-            brightness = (red + green + blue) / 3
-
-            if brightness > 242 or brightness < 18:
-                continue
-
-            spread = max(red, green, blue) - min(red, green, blue)
-            weight = 1 + spread / 80
-
-            candidates.append(
-                (
-                    red,
-                    green,
-                    blue,
-                    weight,
-                )
-            )
-
-        if not candidates:
-            return default
-
-        total_weight = sum(
-            item[3]
-            for item in candidates
-        )
-
-        red = sum(
-            item[0] * item[3]
-            for item in candidates
-        ) / total_weight
-
-        green = sum(
-            item[1] * item[3]
-            for item in candidates
-        ) / total_weight
-
-        blue = sum(
-            item[2] * item[3]
-            for item in candidates
-        ) / total_weight
-
-        return _normalise_product_colour(
-            (
-                int(red),
-                int(green),
-                int(blue),
-            )
-        )
-
-    except Exception:
-        return default
-
-# ======================================================================
-# Generated studio backgrounds
-# ======================================================================
-
-def _vertical_gradient(size, top_colour, bottom_colour):
-    width, height = size
-    image = Image.new("RGB", size, top_colour)
-    draw = ImageDraw.Draw(image)
-
-    for y in range(height):
-        amount = y / max(height - 1, 1)
-        colour = _mix_colour(
-            top_colour,
-            bottom_colour,
-            amount,
-        )
-        draw.line(
-            [(0, y), (width, y)],
-            fill=colour,
-        )
-
-    return image.convert("RGBA")
-
-def _add_radial_glow(
-    canvas,
-    centre,
-    radius,
-    colour,
-    opacity=100,
-):
-    mask = Image.new(
-        "L",
-        canvas.size,
-        0,
-    )
-
-    draw = ImageDraw.Draw(mask)
-    centre_x, centre_y = centre
-    radius_x, radius_y = radius
-
-    draw.ellipse(
-        [
-            centre_x - radius_x,
-            centre_y - radius_y,
-            centre_x + radius_x,
-            centre_y + radius_y,
-        ],
-        fill=int(opacity),
-    )
-
-    mask = mask.filter(
-        ImageFilter.GaussianBlur(
-            max(radius_x, radius_y) // 3
-        )
-    )
-
-    layer = Image.new(
-        "RGBA",
-        canvas.size,
-        (*colour, 255),
-    )
-    layer.putalpha(mask)
-
-    canvas.alpha_composite(layer)
-
-def _add_subtle_grain(canvas, opacity=9):
-    """
-    Add light grain to prevent flat colour banding without making the
-    image look noisy.
-    """
-    noise = Image.effect_noise(
-        canvas.size,
-        5.0,
-    ).convert("L")
-
-    alpha = noise.point(
-        lambda value: int(opacity * value / 255)
-    )
-
-    grain = Image.new(
-        "RGBA",
-        canvas.size,
-        (255, 255, 255, 0),
-    )
-    grain.putalpha(alpha)
-
-    canvas.alpha_composite(grain)
-
-def _add_pedestal(
-    canvas,
-    product_colour,
-    variant,
-):
-    layer = Image.new(
-        "RGBA",
-        canvas.size,
-        (0, 0, 0, 0),
-    )
-    draw = ImageDraw.Draw(layer)
-
-    pedestal_light = _mix_colour(
-        product_colour,
-        (255, 255, 255),
-        0.80,
-    )
-
-    pedestal_edge = _mix_colour(
-        product_colour,
-        (95, 75, 72),
-        0.25,
-    )
-
-    if variant % 3 == 0:
-        draw.rounded_rectangle(
-            [205, 1110, 795, 1285],
-            radius=72,
-            fill=(*pedestal_light, 225),
-            outline=(*pedestal_edge, 95),
-            width=3,
-        )
-
-        draw.ellipse(
-            [205, 1065, 795, 1195],
-            fill=(*_mix_colour(
-                pedestal_light,
-                (255, 255, 255),
-                0.35,
-            ), 245),
-            outline=(*pedestal_edge, 85),
-            width=3,
-        )
-
-    elif variant % 3 == 1:
-        draw.rounded_rectangle(
-            [165, 1140, 835, 1295],
-            radius=28,
-            fill=(*pedestal_light, 220),
-            outline=(*pedestal_edge, 85),
-            width=3,
-        )
-
+        return extras[0]
+    W, H = 900, 760
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    lz = Image.Resampling.LANCZOS
+    if mode == "duo" or len(extras) == 1:
+        sec = ImageOps.contain(extras[0], (400, 520), lz)
+        m = ImageOps.contain(main, (560, 740), lz)
+        layer.paste(sec, (W - sec.width, H - sec.height), sec)
+        layer.paste(m, (0, H - m.height), m)
     else:
-        draw.ellipse(
-            [150, 1105, 850, 1300],
-            fill=(*pedestal_light, 225),
-            outline=(*pedestal_edge, 90),
-            width=3,
-        )
+        s1 = ImageOps.contain(extras[0], (340, 460), lz)
+        s2 = ImageOps.contain(extras[1], (340, 460), lz)
+        m = ImageOps.contain(main, (480, 740), lz)
+        layer.paste(s1, (0, H - s1.height), s1)
+        layer.paste(s2, (W - s2.width, H - s2.height), s2)
+        layer.paste(m, ((W - m.width) // 2, H - m.height), m)
+    bbox = layer.getbbox()
+    return layer.crop(bbox) if bbox else layer
 
-    shadow = Image.new(
-        "RGBA",
-        canvas.size,
-        (0, 0, 0, 0),
-    )
-    shadow_draw = ImageDraw.Draw(shadow)
-
-    shadow_draw.ellipse(
-        [220, 1238, 780, 1335],
-        fill=(20, 15, 18, 70),
-    )
-
-    shadow = shadow.filter(
-        ImageFilter.GaussianBlur(34)
-    )
-
-    canvas.alpha_composite(shadow)
-    canvas.alpha_composite(layer)
-
-def _add_arch(
-    canvas,
-    product_colour,
-    variant,
-):
-    if variant % 3 != 1:
-        return
-
-    layer = Image.new(
-        "RGBA",
-        canvas.size,
-        (0, 0, 0, 0),
-    )
-    draw = ImageDraw.Draw(layer)
-
-    arch_colour = _mix_colour(
-        product_colour,
-        (255, 255, 255),
-        0.76,
-    )
-
-    draw.rounded_rectangle(
-        [155, 465, 845, 1235],
-        radius=330,
-        fill=(*arch_colour, 66),
-        outline=(*arch_colour, 92),
-        width=3,
-    )
-
-    layer = layer.filter(
-        ImageFilter.GaussianBlur(1.2)
-    )
-
-    canvas.alpha_composite(layer)
-
-def _add_satin_waves(
-    canvas,
-    product_colour,
-    variant,
-):
-    if variant % 3 != 2:
-        return
-
-    layer = Image.new(
-        "RGBA",
-        canvas.size,
-        (0, 0, 0, 0),
-    )
-    draw = ImageDraw.Draw(layer)
-
-    wave_colour = _mix_colour(
-        product_colour,
-        (255, 255, 255),
-        0.70,
-    )
-
-    for offset, alpha in (
-        (0, 46),
-        (75, 32),
-        (145, 22),
-    ):
-        points = []
-
-        for x in range(-100, PIN_W + 101, 40):
-            y = (
-                845
-                + offset
-                + int(
-                    58 * math.sin(
-                        (x + variant * 55) / 155
-                    )
-                )
-            )
-            points.append((x, y))
-
-        points += [
-            (PIN_W + 100, PIN_H),
-            (-100, PIN_H),
-        ]
-
-        draw.polygon(
-            points,
-            fill=(*wave_colour, alpha),
-        )
-
-    layer = layer.filter(
-        ImageFilter.GaussianBlur(28)
-    )
-
-    canvas.alpha_composite(layer)
-
-def create_studio_background(
-    product_colour,
-    stage,
-    variant,
-):
-    """
-    Create a clean product-matched studio background.
-
-    No food, rooms, stationery, people or unrelated props are introduced.
-    """
-    product_colour = _normalise_product_colour(
-        product_colour
-    )
-
-    stage_tints = {
-        1: (247, 235, 226),
-        2: (242, 236, 229),
-        3: (239, 228, 232),
-    }
-
-    neutral = stage_tints.get(
-        stage,
-        (245, 236, 230),
-    )
-
-    top_colour = _mix_colour(
-        product_colour,
-        neutral,
-        0.86,
-    )
-
-    bottom_colour = _mix_colour(
-        product_colour,
-        (222, 204, 197),
-        0.72,
-    )
-
-    canvas = _vertical_gradient(
-        (PIN_W, PIN_H),
-        top_colour,
-        bottom_colour,
-    )
-
-    _add_radial_glow(
-        canvas,
-        centre=(500, 820),
-        radius=(390, 500),
-        colour=(255, 250, 243),
-        opacity=155,
-    )
-
-    _add_radial_glow(
-        canvas,
-        centre=(
-            180 if variant % 2 == 0 else 820,
-            300,
-        ),
-        radius=(250, 300),
-        colour=_mix_colour(
-            product_colour,
-            (255, 255, 255),
-            0.65,
-        ),
-        opacity=58,
-    )
-
-    _add_arch(
-        canvas,
-        product_colour,
-        variant,
-    )
-
-    _add_satin_waves(
-        canvas,
-        product_colour,
-        variant,
-    )
-
-    _add_pedestal(
-        canvas,
-        product_colour,
-        variant,
-    )
-
-    _add_subtle_grain(
-        canvas,
-        opacity=7,
-    )
-
-    return canvas
 
 # ======================================================================
-# Optional Pixabay texture
+# PIXABAY: ملمس استوديو هادئ ومُحايد (بلا ألوان فاقعة)
 # ======================================================================
-
-SAFE_TEXTURE_QUERIES = [
-    "cream satin texture",
-    "beige stone texture",
-    "soft rose gradient",
-    "champagne bokeh background",
-]
-
-FORBIDDEN_QUERY_WORDS = {
-    "food",
-    "breakfast",
-    "waffle",
-    "cookie",
-    "coffee",
-    "drink",
-    "cup",
-    "desk",
-    "office",
-    "pen",
-    "notebook",
-    "book",
-    "watch",
-    "flower",
-    "flowers",
-    "person",
-    "people",
-    "face",
-    "hand",
-    "hands",
-    "room",
-    "kitchen",
-    "bathroom",
-    "holiday",
-    "christmas",
-    "bag",
-    "jewelry",
-}
-
-def _safe_texture_query(query, variant=0):
-    value = re.sub(
-        r"[^A-Za-z0-9 +_-]",
-        " ",
-        str(query or ""),
-    )
-
-    value = re.sub(r"\s+", " ", value).strip().lower()
-    words = set(value.split())
-
-    if (
-        not value
-        or words.intersection(FORBIDDEN_QUERY_WORDS)
-    ):
-        return SAFE_TEXTURE_QUERIES[
-            variant % len(SAFE_TEXTURE_QUERIES)
-        ]
-
-    allowed_context = {
-        "texture",
-        "gradient",
-        "bokeh",
-        "satin",
-        "silk",
-        "stone",
-        "marble",
-        "background",
-        "abstract",
-        "cream",
-        "beige",
-        "rose",
-        "pink",
-        "champagne",
-        "soft",
-        "minimal",
-        "pastel",
-    }
-
-    if not words.intersection(allowed_context):
-        return SAFE_TEXTURE_QUERIES[
-            variant % len(SAFE_TEXTURE_QUERIES)
-        ]
-
-    return value[:100]
-
 class PixabayClient:
     ENDPOINT = "https://pixabay.com/api/"
-    MIN_INTERVAL = 0.75
+    MIN_INTERVAL = 0.7
 
     def __init__(self, api_key):
-        self.api_key = str(api_key or "").strip()
-        self.last_call = 0.0
-        self.results = {}
+        self.key = api_key or ""
+        self._last_call = 0.0
+        self._results = {}
 
     @staticmethod
-    def cache_path(url):
-        digest = hashlib.md5(
-            url.encode("utf-8")
-        ).hexdigest()
-
+    def _cache_path(url):
         return os.path.join(
-            BG_CACHE_DIR,
-            f"{digest}.jpg",
+            BG_CACHE_DIR, hashlib.md5(url.encode()).hexdigest() + ".jpg"
         )
 
-    def throttle(self):
-        elapsed = time.time() - self.last_call
+    def _throttle(self):
+        delta = time.time() - self._last_call
+        if delta < self.MIN_INTERVAL:
+            time.sleep(self.MIN_INTERVAL - delta)
+        self._last_call = time.time()
 
-        if elapsed < self.MIN_INTERVAL:
-            time.sleep(self.MIN_INTERVAL - elapsed)
-
-        self.last_call = time.time()
-
-    def search(self, query, per_page=20):
-        if not self.api_key:
+    def search(self, query, per_page=24):
+        q = re.sub(r"[^A-Za-z0-9 +-]", " ", str(query)).strip()[:100]
+        if not q or not self.key:
             return []
-
-        cleaned_query = _safe_texture_query(query)
-
-        if cleaned_query in self.results:
-            return self.results[cleaned_query]
-
-        self.throttle()
-
+        if q in self._results:
+            return self._results[q]
+        self._throttle()
         try:
-            response = HTTP.get(
+            res = HTTP.get(
                 self.ENDPOINT,
                 params={
-                    "key": self.api_key,
-                    "q": cleaned_query,
+                    "key": self.key,
+                    "q": q,
                     "category": "backgrounds",
                     "image_type": "photo",
+                    "orientation": "vertical",
+                    "min_width": 900,
+                    "min_height": 1300,
                     "safesearch": "true",
                     "order": "popular",
                     "per_page": per_page,
-                    "min_width": 900,
-                    "min_height": 900,
                 },
-                timeout=25,
+                timeout=20,
             )
-
-            if response.status_code == 429:
-                log.warning("Pixabay rate limited")
+            if res.status_code == 429:
+                log.warning("Pixabay rate limited, cooling down 20s")
+                time.sleep(20)
                 return []
-
-            response.raise_for_status()
-            hits = response.json().get("hits", []) or []
-
-        except Exception as exc:
-            log.warning(
-                "Pixabay search failed for '%s': %s",
-                cleaned_query,
-                str(exc)[:160],
-            )
+            res.raise_for_status()
+            hits = res.json().get("hits", []) or []
+        except Exception as e:
+            log.warning("Pixabay search failed (%s): %s", q, str(e)[:140])
             hits = []
-
-        self.results[cleaned_query] = hits
+        self._results[q] = hits
         return hits
 
     def download(self, url):
-        if not url:
-            return None
-
-        path = self.cache_path(url)
-
-        if (
-            os.path.exists(path)
-            and os.path.getsize(path) > 10000
-        ):
+        path = self._cache_path(url)
+        if os.path.exists(path) and os.path.getsize(path) > 10000:
             try:
-                image = Image.open(path)
-                image.load()
-                return image.convert("RGB")
+                return Image.open(path).convert("RGB")
             except Exception:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-
+                pass
         try:
-            response = HTTP.get(url, timeout=30)
-            response.raise_for_status()
-
-            image = Image.open(
-                BytesIO(response.content)
-            )
-            image.load()
-            image = image.convert("RGB")
-
-            image.save(
-                path,
-                "JPEG",
-                quality=88,
-                optimize=True,
-            )
-
-            return image
-
-        except Exception as exc:
-            log.warning(
-                "Pixabay download failed: %s",
-                str(exc)[:150],
-            )
+            data = HTTP.get(url, timeout=30).content
+            img = Image.open(BytesIO(data))
+            img.load()
+            img = img.convert("RGB")
+            img.save(path, "JPEG", quality=88)
+            return img
+        except Exception as e:
+            log.warning("Pixabay download failed: %s", str(e)[:120])
             return None
+
 
 PIXABAY = PixabayClient(PIXABAY_API_KEY)
 
-def _is_clean_texture(image):
-    """
-    Visual safety check. Pixabay is rejected if the image contains
-    recognisable objects or scenes.
-    """
-    prompt = (
-        "Inspect this image as a candidate subtle texture for a luxury "
-        "beauty product graphic. Return only JSON with keys clean and "
-        "reason. clean must be TRUE only for an abstract gradient, plain "
-        "studio wall, satin or silk texture, subtle stone or marble texture, "
-        "or abstract bokeh. Return FALSE if there is any food, drink, cup, "
-        "desk, stationery, watch, jewellery, room, person, face, hand, "
-        "flower, holiday object, text, logo, product or recognisable prop."
-    )
 
+def _is_clean_backdrop(img):
+    prompt = (
+        "Inspect this candidate background for a luxury beauty Pinterest pin. "
+        "Return ONLY JSON: {\"clean\": bool}. "
+        "TRUE ONLY if it is a subtle neutral texture (white marble, cream linen, "
+        "soft plaster, neutral stone, minimal paper). FALSE if it is neon, bright "
+        "pink/purple/red, dark mud, or shows ANY food, drinks, watches, pens, "
+        "people, faces, hands, flowers, holiday items, text, or objects."
+    )
     try:
-        result = _gen(
+        res = _gen(
             VISION_MODELS,
-            [
-                prompt,
-                types.Part.from_bytes(
-                    data=_jpeg_bytes(image, 420),
-                    mime_type="image/jpeg",
-                ),
-            ],
+            [prompt, types.Part.from_bytes(data=_jpeg_bytes(img, 384), mime_type="image/jpeg")],
             tries=1,
         )
-
-        return bool(result.get("clean"))
-
+        return bool(res.get("clean"))
     except Exception:
         return False
 
-def _blend_texture(
-    studio_background,
-    texture,
-    opacity=0.16,
-):
-    fitted = ImageOps.fit(
-        texture.convert("RGB"),
-        studio_background.size,
-        Image.Resampling.LANCZOS,
-    )
 
-    fitted = fitted.filter(
-        ImageFilter.GaussianBlur(8)
-    )
-
-    # Convert the texture to a low-contrast luminosity layer.
-    grey = fitted.convert("L")
-    grey = ImageOps.autocontrast(
-        grey,
-        cutoff=4,
-    )
-
-    neutral_texture = Image.merge(
-        "RGB",
-        (grey, grey, grey),
-    ).convert("RGBA")
-
-    return Image.blend(
-        studio_background.convert("RGBA"),
-        neutral_texture,
-        max(0.0, min(0.22, opacity)),
-    )
-
-def fetch_background(
-    query,
-    product_colour,
-    stage,
-    variant,
-):
-    """
-    Always create the studio background first.
-
-    When Pixabay is enabled, use a validated Pixabay image only as a
-    low-opacity texture. It never determines the scene or product context.
-    """
-    studio = create_studio_background(
-        product_colour,
-        stage,
-        variant,
-    )
-
-    if not USE_PIXABAY_TEXTURES:
-        log.info("Background: generated studio")
-        return studio
-
-    if not PIXABAY_API_KEY:
-        log.warning(
-            "USE_PIXABAY_TEXTURES=1 but PIXABAY_API_KEY is empty"
-        )
-        return studio
-
-    safe_query = _safe_texture_query(
-        query,
-        variant,
-    )
-
-    hits = PIXABAY.search(safe_query)
-
-    if not hits:
-        log.info(
-            "Background: generated studio; no Pixabay texture found"
-        )
-        return studio
-
-    pool = hits[:10]
-    start = variant % len(pool)
-
-    candidates = (
-        pool[start:]
-        + pool[:start]
-    )[:4]
-
-    for hit in candidates:
-        preview_url = (
-            hit.get("webformatURL")
-            or hit.get("largeImageURL")
-        )
-
-        preview = PIXABAY.download(preview_url)
-
-        if preview is None:
-            continue
-
-        if not _is_clean_texture(preview):
-            continue
-
-        large_url = (
-            hit.get("largeImageURL")
-            or preview_url
-        )
-
-        full_image = PIXABAY.download(large_url)
-
-        if full_image is None:
-            continue
-
-        log.info(
-            "Background: studio plus vetted Pixabay texture '%s'",
-            safe_query,
-        )
-
-        return _blend_texture(
-            studio,
-            full_image,
-            opacity=0.13,
-        )
-
-    log.info(
-        "Background: generated studio; all Pixabay candidates rejected"
-    )
-
-    return studio
-
-# ======================================================================
-# Pin templates
-# ======================================================================
-
-THEMES = {
-    1: {
-        "accent": (157, 101, 75),
-        "accent_light": (232, 207, 187),
-        "text": (38, 29, 27),
-        "light_text": (255, 252, 248),
-        "badge": "BEAUTY DISCOVERY",
-        "cta": "SEE THE DETAILS",
-    },
-    2: {
-        "accent": (128, 91, 72),
-        "accent_light": (229, 211, 196),
-        "text": (36, 31, 29),
-        "light_text": (255, 252, 248),
-        "badge": "HONEST BREAKDOWN",
-        "cta": "IS IT WORTH IT",
-    },
-    3: {
-        "accent": (126, 72, 83),
-        "accent_light": (229, 201, 207),
-        "text": (39, 27, 31),
-        "light_text": (255, 250, 247),
-        "badge": "SMART BUYER GUIDE",
-        "cta": "CHECK THE OPTIONS",
-    },
-}
-
-def _pill(
-    draw,
-    centre_x,
-    centre_y,
-    text,
-    font,
-    background,
-    foreground,
-    horizontal_padding=32,
-    height=50,
-    outline=None,
-):
-    text_width = int(
-        draw.textlength(text, font=font)
-    )
-
-    width = text_width + horizontal_padding * 2
-
-    box = [
-        centre_x - width // 2,
-        centre_y - height // 2,
-        centre_x + width // 2,
-        centre_y + height // 2,
+def fetch_pixabay_texture(query, offset, seed=0):
+    """يجلب ملمساً ناعماً محايد اللون من Pixabay (بدون ألوان فاقعة)."""
+    attempts = [
+        str(query),
+        random.Random(seed).choice([
+            "white marble texture", "cream linen texture",
+            "beige plaster background", "soft white stone",
+        ]),
     ]
+    for q in [a for a in attempts if a.strip()]:
+        hits = PIXABAY.search(q)
+        if not hits:
+            continue
+        pool = hits[: min(len(hits), 12)]
+        picks = [pool[(offset + i) % len(pool)] for i in range(min(4, len(pool)))]
+        for h in picks:
+            thumb_url = h.get("webformatURL") or h.get("largeImageURL")
+            if not thumb_url:
+                continue
+            th = PIXABAY.download(thumb_url)
+            if th is None or not _is_clean_backdrop(th):
+                continue
+            full = PIXABAY.download(h.get("largeImageURL") or thumb_url)
+            if full is None:
+                continue
+            bg = ImageOps.fit(full, (PIN_W, PIN_H), Image.Resampling.LANCZOS)
+            bg = ImageEnhance.Color(bg).enhance(0.18)   # تهدئة الألوان تماماً
+            bg = bg.filter(ImageFilter.GaussianBlur(radius=4.5))
+            log.info("  texture: clean pixabay '%s'", q)
+            return bg.convert("RGBA")
+    log.info("  texture: pure studio palette (no clean pixabay hit)")
+    return None
 
-    draw.rounded_rectangle(
-        box,
-        radius=height // 2,
-        fill=background,
-        outline=outline,
-        width=2 if outline else 0,
-    )
 
-    draw.text(
-        (centre_x, centre_y),
-        text,
-        font=font,
-        fill=foreground,
-        anchor="mm",
-    )
+def make_studio_canvas(base_rgb, texture_img, texture_alpha=45, light_rgb=None):
+    """يبني خلفية استوديو فاخرة هادئة مع إضاءة ناعمة ولمسة ملمس عضوي."""
+    canvas = Image.new("RGBA", (PIN_W, PIN_H), (*base_rgb, 255))
+    if texture_img is not None and texture_alpha > 0:
+        tex = texture_img.copy()
+        tex.putalpha(texture_alpha)
+        canvas.alpha_composite(tex)
+    if light_rgb:
+        glow = Image.new("L", (PIN_W, PIN_H), 0)
+        gd = ImageDraw.Draw(glow)
+        gd.ellipse([120, 260, 880, 1080], fill=135)
+        glow = glow.filter(ImageFilter.GaussianBlur(190))
+        spot = Image.new("RGBA", (PIN_W, PIN_H), (*light_rgb, 255))
+        spot.putalpha(glow)
+        canvas.alpha_composite(spot)
+    return canvas
 
-    return width
 
-def _draw_headline(
-    draw,
-    text,
-    top,
-    bottom,
-    colour,
-    accent_colour,
-    max_width=820,
-):
-    lines, font, line_height = wrap_fit(
-        draw,
-        text,
-        max_width,
-        max_lines=2,
-        start=86,
-        min_size=45,
-        max_h=bottom - top,
-        line_mult=1.18,
-    )
+# ======================================================================
+# تصميم البن: 3 قوالب تحريرية فاخرة (Editorial Beauty)
+# ======================================================================
+SITE_TAG = os.environ.get("SITE_TAG", "").strip().upper()
 
-    total_height = line_height * len(lines)
-    current_y = (
-        top
-        + (bottom - top - total_height) // 2
-        + line_height // 2
-    )
 
-    for index, line in enumerate(lines):
-        line_colour = (
-            accent_colour
-            if index == len(lines) - 1 and len(lines) > 1
-            else colour
-        )
-
-        draw.text(
-            (PIN_W // 2, current_y),
-            line,
-            font=font,
-            fill=line_colour,
-            anchor="mm",
-        )
-
-        current_y += line_height
-
-def _product_shadow(
-    canvas,
-    product,
-    x,
-    y,
-):
-    alpha = product.split()[3]
-
-    shadow = Image.new(
-        "RGBA",
-        canvas.size,
-        (0, 0, 0, 0),
-    )
-
-    silhouette = Image.new(
-        "RGBA",
-        product.size,
-        (18, 12, 15, 92),
-    )
-
-    shadow.paste(
-        silhouette,
-        (x + 12, y + 20),
-        alpha,
-    )
-
-    shadow = shadow.filter(
-        ImageFilter.GaussianBlur(24)
-    )
-
-    floor_shadow = Image.new(
-        "RGBA",
-        canvas.size,
-        (0, 0, 0, 0),
-    )
-
-    draw = ImageDraw.Draw(floor_shadow)
-
-    centre_x = x + product.width // 2
-    bottom_y = y + product.height - 3
-    radius_x = max(90, int(product.width * 0.38))
-
-    draw.ellipse(
-        [
-            centre_x - radius_x,
-            bottom_y - 28,
-            centre_x + radius_x,
-            bottom_y + 28,
-        ],
-        fill=(20, 12, 15, 72),
-    )
-
-    floor_shadow = floor_shadow.filter(
-        ImageFilter.GaussianBlur(24)
-    )
-
-    canvas.alpha_composite(floor_shadow)
-    canvas.alpha_composite(shadow)
-
-def _product_glow(
-    canvas,
-    product,
-    x,
-    y,
-    colour,
-):
-    mask = Image.new(
-        "L",
-        canvas.size,
-        0,
-    )
-
-    draw = ImageDraw.Draw(mask)
-
-    centre_x = x + product.width // 2
-    centre_y = y + product.height // 2
-
-    draw.ellipse(
-        [
-            centre_x - product.width // 2 - 70,
-            centre_y - product.height // 2 - 70,
-            centre_x + product.width // 2 + 70,
-            centre_y + product.height // 2 + 70,
-        ],
-        fill=62,
-    )
-
-    mask = mask.filter(
-        ImageFilter.GaussianBlur(95)
-    )
-
-    layer = Image.new(
-        "RGBA",
-        canvas.size,
-        (*colour, 255),
-    )
-    layer.putalpha(mask)
-
-    canvas.alpha_composite(layer)
-
-def _draw_micro(
-    draw,
-    text,
-    y,
-    foreground,
-    background,
-):
-    if not text:
+def _draw_tracked(draw, cx, cy, text, font, fill, spacing=5):
+    """رسم نص متباعد الأحرف على خط أفقي مضبوط (أسلوب العلامات الفاخرة)."""
+    s = str(text)
+    if not s:
         return
+    widths = [draw.textlength(ch, font=font) for ch in s]
+    total_w = sum(widths) + spacing * max(len(s) - 1, 0)
+    bbox = draw.textbbox((0, 0), "AG", font=font)
+    y = cy - (bbox[1] + bbox[3]) // 2
+    x = cx - total_w / 2
+    for ch, w in zip(s, widths):
+        draw.text((x, y), ch, font=font, fill=fill)
+        x += w + spacing
 
-    _pill(
-        draw,
-        PIN_W // 2,
-        y,
-        text,
-        get_font(27, "body"),
-        background,
-        foreground,
-        horizontal_padding=30,
-        height=48,
+
+def _draw_headline(draw, text, top_y, bottom_y, max_w, color,
+                   max_lines=2, start=62, min_size=34):
+    lines, hf, line_h = wrap_fit(
+        draw, text, max_w, max_lines=max_lines, start=start, min_size=min_size,
+        kind="head", max_h=bottom_y - top_y, line_mult=1.28,
+    )
+    total_h = line_h * len(lines)
+    y = top_y + (bottom_y - top_y - total_h) // 2 + line_h // 2
+    for line in lines:
+        draw.text((PIN_W // 2, y), line, font=hf, fill=color, anchor="mm")
+        y += line_h
+
+
+def _draw_check_badge(draw, cx, cy, r, bg_color, check_color=(255, 255, 255)):
+    draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=bg_color)
+    draw.line(
+        [(cx - 7, cy + 1), (cx - 2, cy + 6), (cx + 8, cy - 6)],
+        fill=check_color, width=3, joint="curve",
     )
 
-def _draw_cta(
-    draw,
-    text,
-    fill,
-    foreground,
-    outline=None,
-):
-    box = [220, 1320, 780, 1400]
 
-    draw.rounded_rectangle(
-        box,
-        radius=40,
-        fill=fill,
-        outline=outline,
-        width=2 if outline else 0,
-    )
+def _ground_shadow(canvas, prod_img, px, py):
+    soft = Image.new("RGBA", (PIN_W, PIN_H), (0, 0, 0, 0))
+    silhouette = Image.new("RGBA", prod_img.size, (0, 0, 0, 85))
+    soft.paste(silhouette, (px + 6, py + 14), mask=prod_img.split()[3])
+    soft = soft.filter(ImageFilter.GaussianBlur(22))
 
-    draw.text(
-        (PIN_W // 2, 1360),
-        text,
-        font=get_font(32, "body"),
-        fill=foreground,
-        anchor="mm",
-    )
+    ellipse = Image.new("RGBA", (PIN_W, PIN_H), (0, 0, 0, 0))
+    ed = ImageDraw.Draw(ellipse)
+    cx = px + prod_img.width // 2
+    cy = py + prod_img.height - 2
+    rw = int(prod_img.width * 0.42)
+    ed.ellipse([cx - rw, cy - 18, cx + rw, cy + 18], fill=(0, 0, 0, 85))
+    ellipse = ellipse.filter(ImageFilter.GaussianBlur(18))
 
-def _template_clean_editorial(
-    canvas,
-    theme,
-    overlay,
-    micro,
-    product_layer,
-):
-    """
-    Primary conversion template:
-    headline at top, one large product, small CTA at bottom.
-    """
-    draw = ImageDraw.Draw(canvas)
+    canvas.alpha_composite(ellipse)
+    canvas.alpha_composite(soft)
 
-    draw.rounded_rectangle(
-        [42, 42, 958, 1428],
-        radius=42,
-        outline=(*theme["accent"], 105),
-        width=3,
-    )
 
-    _pill(
-        draw,
-        PIN_W // 2,
-        82,
-        theme["badge"],
-        get_font(24, "body"),
-        (*theme["accent_light"], 238),
-        theme["text"],
-        height=46,
-    )
+def _fit_inline_strip(draw, items, max_w, start_size=24, min_size=17):
+    txt = "   |   ".join([str(i).strip() for i in items if str(i).strip()])
+    for sz in range(start_size, min_size - 1, -1):
+        f = get_font(sz, "body")
+        if draw.textlength(txt, font=f) <= max_w:
+            return txt, f
+    return _cut(txt, 58), get_font(min_size, "body")
 
-    _draw_headline(
-        draw,
-        overlay,
-        top=122,
-        bottom=350,
-        colour=theme["text"],
-        accent_colour=theme["accent"],
-        max_width=820,
-    )
-
-    _draw_micro(
-        draw,
-        micro,
-        y=388,
-        foreground=theme["text"],
-        background=(*theme["accent_light"], 210),
-    )
-
-    max_product_height = 760 if micro else 800
-
-    product = ImageOps.contain(
-        product_layer,
-        (760, max_product_height),
-        Image.Resampling.LANCZOS,
-    )
-
-    x = (PIN_W - product.width) // 2
-    y = 455 + (770 - product.height) // 2
-
-    _product_glow(
-        canvas,
-        product,
-        x,
-        y,
-        theme["accent_light"],
-    )
-
-    _product_shadow(
-        canvas,
-        product,
-        x,
-        y,
-    )
-
-    canvas.alpha_composite(
-        product,
-        (x, y),
-    )
-
-    draw = ImageDraw.Draw(canvas)
-
-    _draw_cta(
-        draw,
-        theme["cta"],
-        fill=theme["text"],
-        foreground=theme["light_text"],
-    )
-
-def _template_ivory_card(
-    canvas,
-    theme,
-    overlay,
-    micro,
-    product_layer,
-):
-    """Light editorial card with strong separation and no overlap."""
-    card_shadow = Image.new(
-        "RGBA",
-        canvas.size,
-        (0, 0, 0, 0),
-    )
-
-    shadow_draw = ImageDraw.Draw(card_shadow)
-
-    shadow_draw.rounded_rectangle(
-        [80, 394, 920, 1260],
-        radius=52,
-        fill=(30, 20, 22, 50),
-    )
-
-    card_shadow = card_shadow.filter(
-        ImageFilter.GaussianBlur(24)
-    )
-
-    canvas.alpha_composite(card_shadow)
-
-    card = Image.new(
-        "RGBA",
-        canvas.size,
-        (0, 0, 0, 0),
-    )
-
-    card_draw = ImageDraw.Draw(card)
-
-    card_draw.rounded_rectangle(
-        [80, 384, 920, 1250],
-        radius=52,
-        fill=(255, 252, 247, 238),
-        outline=(*theme["accent"], 100),
-        width=3,
-    )
-
-    canvas.alpha_composite(card)
-
-    draw = ImageDraw.Draw(canvas)
-
-    _pill(
-        draw,
-        PIN_W // 2,
-        76,
-        theme["badge"],
-        get_font(24, "body"),
-        (*theme["accent_light"], 240),
-        theme["text"],
-        height=46,
-    )
-
-    _draw_headline(
-        draw,
-        overlay,
-        top=115,
-        bottom=340,
-        colour=theme["text"],
-        accent_colour=theme["accent"],
-        max_width=820,
-    )
-
-    product = ImageOps.contain(
-        product_layer,
-        (700, 690),
-        Image.Resampling.LANCZOS,
-    )
-
-    x = (PIN_W - product.width) // 2
-    y = 430 + (700 - product.height) // 2
-
-    _product_shadow(
-        canvas,
-        product,
-        x,
-        y,
-    )
-
-    canvas.alpha_composite(
-        product,
-        (x, y),
-    )
-
-    draw = ImageDraw.Draw(canvas)
-
-    if micro:
-        draw.line(
-            [(260, 1165), (740, 1165)],
-            fill=(221, 207, 196),
-            width=2,
-        )
-
-        draw.text(
-            (PIN_W // 2, 1205),
-            micro,
-            font=get_font(29, "body"),
-            fill=theme["text"],
-            anchor="mm",
-        )
-
-    _draw_cta(
-        draw,
-        theme["cta"],
-        fill=theme["accent"],
-        foreground=(255, 252, 248),
-    )
-
-def _template_magazine(
-    canvas,
-    theme,
-    overlay,
-    micro,
-    product_layer,
-):
-    """
-    Magazine-style layout with an ivory header and clean product stage.
-    """
-    header = Image.new(
-        "RGBA",
-        (PIN_W, 390),
-        (255, 252, 247, 242),
-    )
-
-    canvas.alpha_composite(
-        header,
-        (0, 0),
-    )
-
-    draw = ImageDraw.Draw(canvas)
-
-    draw.rectangle(
-        [0, 0, PIN_W, 10],
-        fill=theme["accent"],
-    )
-
-    _pill(
-        draw,
-        PIN_W // 2,
-        68,
-        theme["badge"],
-        get_font(23, "body"),
-        (*theme["accent_light"], 240),
-        theme["text"],
-        height=44,
-    )
-
-    _draw_headline(
-        draw,
-        overlay,
-        top=105,
-        bottom=315,
-        colour=theme["text"],
-        accent_colour=theme["accent"],
-        max_width=820,
-    )
-
-    _draw_micro(
-        draw,
-        micro,
-        y=344,
-        foreground=theme["text"],
-        background=(*theme["accent_light"], 210),
-    )
-
-    product = ImageOps.contain(
-        product_layer,
-        (770, 760),
-        Image.Resampling.LANCZOS,
-    )
-
-    x = (PIN_W - product.width) // 2
-    y = 430 + (790 - product.height) // 2
-
-    _product_glow(
-        canvas,
-        product,
-        x,
-        y,
-        theme["accent_light"],
-    )
-
-    _product_shadow(
-        canvas,
-        product,
-        x,
-        y,
-    )
-
-    canvas.alpha_composite(
-        product,
-        (x, y),
-    )
-
-    draw = ImageDraw.Draw(canvas)
-
-    _draw_cta(
-        draw,
-        theme["cta"],
-        fill=(255, 252, 247),
-        foreground=theme["text"],
-        outline=theme["accent"],
-    )
-
-TEMPLATES = [
-    _template_clean_editorial,
-    _template_ivory_card,
-    _template_magazine,
-]
 
 def _finalize(canvas, output_path):
-    os.makedirs(
-        os.path.dirname(output_path) or ".",
-        exist_ok=True,
-    )
-
     rgb = canvas.convert("RGB")
-
-    for quality in (94, 90, 86, 80, 74):
-        rgb.save(
-            output_path,
-            "JPEG",
-            quality=quality,
-            optimize=True,
-            subsampling=1,
-        )
-
+    for q in (94, 88, 82, 74):
+        rgb.save(output_path, "JPEG", quality=q, optimize=True, subsampling=1)
         if os.path.getsize(output_path) <= MAX_PIN_BYTES:
             break
-
-    file_size_kb = os.path.getsize(output_path) / 1024
-
     log.info(
-        "Pin saved: %s (%.0f KB)",
-        output_path,
-        file_size_kb,
+        "  pin saved: %s (%.0f KB)", output_path, os.path.getsize(output_path) / 1024
     )
+
+
+# ---------------------- القالب 1: القوس المعماري الفاخر ----------------------
+def _tpl_arch_editorial(texture, v, prod_layer):
+    ivory = (246, 241, 234)
+    arch_fill = (236, 227, 214)
+    espresso = (32, 26, 24)
+    bronze = (154, 114, 76)
+    gold_line = (208, 184, 152)
+
+    canvas = make_studio_canvas(ivory, texture, texture_alpha=36, light_rgb=(255, 252, 248))
+    draw = ImageDraw.Draw(canvas)
+
+    draw.rectangle([0, 0, PIN_W, 8], fill=bronze)
+    _draw_tracked(draw, PIN_W // 2, 70, v["eyebrow"], get_font(22, "body"), bronze, spacing=5)
+    _draw_headline(draw, v["overlay"], 108, 292, 840, espresso, max_lines=2, start=60, min_size=34)
+
+    # قوس معماري ناعم في الوسط يحتضن المنتج
+    draw.pieslice([110, 325, 890, 1105], 180, 360, fill=arch_fill)
+    draw.rectangle([110, 715, 890, 1170], fill=arch_fill)
+    draw.arc([110, 325, 890, 1105], 180, 360, fill=gold_line, width=2)
+    draw.line([(110, 715), (110, 1170), (890, 1170), (890, 715)], fill=gold_line, width=2)
+
+    prod = ImageOps.contain(prod_layer, (600, 610), Image.Resampling.LANCZOS)
+    px = (PIN_W - prod.width) // 2
+    py = 395 + (640 - prod.height) // 2
+    _ground_shadow(canvas, prod, px, py)
+    canvas.alpha_composite(prod, (px, py))
+
+    draw = ImageDraw.Draw(canvas)
+    draw.line([(230, 1068), (770, 1068)], fill=(212, 194, 170), width=2)
+    strip_txt, strip_f = _fit_inline_strip(draw, v["bullets"], 720, start_size=23, min_size=17)
+    draw.text((PIN_W // 2, 1118), strip_txt, font=strip_f, fill=(72, 58, 48), anchor="mm")
+
+    # زر فاخر متزن الحجم
+    draw.rounded_rectangle([200, 1242, 800, 1340], radius=10, fill=espresso)
+    _draw_tracked(draw, PIN_W // 2, 1291, v["cta"], get_font(24, "body"), ivory, spacing=4)
+    return canvas
+
+
+# ---------------------- القالب 2: قائمة المزايا الجانبية ----------------------
+def _tpl_feature_checklist(texture, v, prod_layer):
+    blush = (247, 242, 238)
+    charcoal = (30, 24, 24)
+    rose_bronze = (158, 106, 88)
+    divider = (224, 212, 202)
+
+    canvas = make_studio_canvas(blush, texture, texture_alpha=32, light_rgb=(255, 250, 248))
+    draw = ImageDraw.Draw(canvas)
+
+    draw.rectangle([0, 0, PIN_W, 8], fill=rose_bronze)
+    _draw_tracked(draw, PIN_W // 2, 70, v["eyebrow"], get_font(22, "body"), rose_bronze, spacing=5)
+    _draw_headline(draw, v["overlay"], 108, 290, 860, charcoal, max_lines=2, start=60, min_size=34)
+    draw.line([(72, 316), (928, 316)], fill=divider, width=2)
+
+    # اليسار: بطاقة المنتج النظيفة
+    sh = Image.new("RGBA", (PIN_W, PIN_H), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(sh)
+    sd.rounded_rectangle([64, 366, 512, 1146], radius=22, fill=(0, 0, 0, 38))
+    canvas.alpha_composite(sh.filter(ImageFilter.GaussianBlur(18)))
+
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle([64, 358, 512, 1138], radius=22,
+                           fill=(255, 255, 255), outline=divider, width=2)
+    prod = ImageOps.contain(prod_layer, (370, 660), Image.Resampling.LANCZOS)
+    px = 64 + (448 - prod.width) // 2
+    py = 390 + (710 - prod.height) // 2
+    _ground_shadow(canvas, prod, px, py)
+    canvas.alpha_composite(prod, (px, py))
+
+    # اليمين: 3 نقاط فائدة بعلامات صح أنيقة
+    draw = ImageDraw.Draw(canvas)
+    draw.text((552, 412), "KEY HIGHLIGHTS", font=get_font(21, "body"),
+              fill=rose_bronze, anchor="lm")
+    draw.line([(552, 440), (740, 440)], fill=rose_bronze, width=2)
+
+    row_ys = [530, 745, 960]
+    for idx, bullet in enumerate(v["bullets"][:3]):
+        ry = row_ys[idx]
+        _draw_check_badge(draw, 574, ry, 18, rose_bronze)
+        b_lines, bf, blh = wrap_fit(
+            draw, bullet, max_w=322, max_lines=2, start=28, min_size=20,
+            kind="body", max_h=88, line_mult=1.22,
+        )
+        start_y = ry - (blh * (len(b_lines) - 1)) // 2
+        for li, line in enumerate(b_lines):
+            draw.text((610, start_y + li * blh), line, font=bf, fill=charcoal, anchor="lm")
+        if idx < 2:
+            draw.line([(552, ry + 105), (928, ry + 105)], fill=divider, width=1)
+
+    draw.rounded_rectangle([72, 1242, 928, 1340], radius=10, fill=charcoal)
+    _draw_tracked(draw, PIN_W // 2, 1291, v["cta"], get_font(25, "body"), blush, spacing=4)
+    return canvas
+
+
+# ---------------------- القالب 3: الاستوديو الداكن الفاخر ----------------------
+def _tpl_studio_luxury(texture, v, prod_layer):
+    espresso = (28, 22, 22)
+    champagne = (224, 188, 128)
+    cream = (248, 243, 236)
+
+    canvas = make_studio_canvas(espresso, texture, texture_alpha=24, light_rgb=(88, 66, 52))
+    draw = ImageDraw.Draw(canvas)
+
+    draw.rectangle([34, 34, PIN_W - 34, PIN_H - 34], outline=(165, 136, 92), width=2)
+    _draw_tracked(draw, PIN_W // 2, 86, v["eyebrow"], get_font(22, "body"), champagne, spacing=5)
+    _draw_headline(draw, v["overlay"], 124, 308, 830, cream, max_lines=2, start=60, min_size=34)
+
+    prod = ImageOps.contain(prod_layer, (660, 620), Image.Resampling.LANCZOS)
+    px = (PIN_W - prod.width) // 2
+    py = 355 + (650 - prod.height) // 2
+    _ground_shadow(canvas, prod, px, py)
+    canvas.alpha_composite(prod, (px, py))
+
+    draw = ImageDraw.Draw(canvas)
+    draw.line([(200, 1068), (800, 1068)], fill=(96, 78, 56), width=2)
+    strip_txt, strip_f = _fit_inline_strip(draw, v["bullets"], 820, start_size=24, min_size=18)
+    draw.text((PIN_W // 2, 1118), strip_txt, font=strip_f, fill=(234, 222, 206), anchor="mm")
+
+    draw.rounded_rectangle([200, 1242, 800, 1340], radius=10, fill=champagne)
+    _draw_tracked(draw, PIN_W // 2, 1291, v["cta"], get_font(24, "body"), espresso, spacing=4)
+    return canvas
+
+
+TEMPLATES = [_tpl_arch_editorial, _tpl_feature_checklist, _tpl_studio_luxury]
+
 
 def create_pin_image(
-    product_layer,
-    overlay_text,
-    background_query,
-    output_path,
-    stage,
-    variant=0,
-    seed=0,
-    micro_text="",
+    prod_layer, overlay_text, bg_query, output_path,
+    stage, variant=0, seed=0, micro_text="",
+    eyebrow="BEAUTY EDIT", bullets=None, cta_text="READ FULL BREAKDOWN",
 ):
-    """Generate one Pinterest-ready 1000x1500 image."""
-    theme = THEMES.get(stage, THEMES[1])
-
-    product_colour = _dominant_colour(
-        product_layer,
-        default=theme["accent"],
-    )
-
-    canvas = fetch_background(
-        background_query,
-        product_colour,
-        stage,
-        variant + seed,
-    ).convert("RGBA")
-
-    template_index = (
-        seed + stage + variant
-    ) % len(TEMPLATES)
-
-    template = TEMPLATES[template_index]
-
-    template(
-        canvas,
-        theme,
-        str(overlay_text).upper(),
-        str(micro_text).upper(),
-        product_layer,
-    )
+    """ينتج بن 1000x1500 تحريرياً متناسقاً مع تنوع تلقائي بين القوالب الثلاثة."""
+    texture = fetch_pixabay_texture(bg_query, seed + (stage - 1) + variant, seed)
+    v = {
+        "eyebrow": eyebrow,
+        "overlay": overlay_text,
+        "bullets": _clean_bullets(bullets, micro_text),
+        "cta": cta_text,
+    }
+    idx = (seed + stage - 1 + variant) % len(TEMPLATES)
+    canvas = TEMPLATES[idx](texture, v, prod_layer)
 
     if SITE_TAG:
-        draw = ImageDraw.Draw(canvas)
+        d = ImageDraw.Draw(canvas)
+        tag_color = (180, 155, 120) if idx == 2 else (130, 112, 98)
+        _draw_tracked(d, PIN_W // 2, 1412, SITE_TAG, get_font(19, "body"), tag_color, spacing=4)
 
-        tag_font = get_font(22, "body")
-        tag_width = int(
-            draw.textlength(
-                SITE_TAG,
-                font=tag_font,
-            )
-        )
-
-        draw.rounded_rectangle(
-            [
-                PIN_W // 2 - tag_width // 2 - 24,
-                1440,
-                PIN_W // 2 + tag_width // 2 + 24,
-                1482,
-            ],
-            radius=20,
-            fill=(30, 24, 25, 138),
-        )
-
-        draw.text(
-            (PIN_W // 2, 1461),
-            SITE_TAG,
-            font=tag_font,
-            fill=(255, 252, 247),
-            anchor="mm",
-        )
-
-    _finalize(
-        canvas,
-        output_path,
-    )
-
+    _finalize(canvas, output_path)
     return output_path
 
-# ======================================================================
-# Blogger content
-# ======================================================================
 
+# ----------------------------------------------------------------------
+# النشر على Blogger
+# ----------------------------------------------------------------------
 LABELS = {
     "luxury_skincare": "Luxury-Skincare",
     "hair_devices": "Hair-Tools",
@@ -2975,160 +1140,82 @@ LABELS = {
     "makeup_tools": "Makeup-Tools",
 }
 
-def _escape_url(url):
-    return html.escape(
-        str(url or "").strip(),
-        quote=True,
-    )
 
-def _cta(link, text, background="#FF9900", foreground="#000"):
-    safe_link = _escape_url(link)
-
+def _cta(link, text, bg="#FF9900", fg="#000"):
     return (
-        '<p style="text-align:center;margin:24px 0">'
-        f'<a href="{safe_link}" '
-        'rel="nofollow sponsored noopener" '
-        'target="_blank" '
-        f'style="background:{background};color:{foreground};'
-        'padding:14px 30px;text-decoration:none;font-weight:700;'
-        'border-radius:8px;display:inline-block;font-size:17px">'
-        f'{text}</a></p>'
+        f'<p style="text-align:center;margin:24px 0">'
+        f'<a href="{link}" rel="nofollow sponsored noopener" target="_blank" '
+        f'style="background:{bg};color:{fg};padding:14px 30px;'
+        f'text-decoration:none;font-weight:700;border-radius:8px;'
+        f'display:inline-block;font-size:17px">{text}</a></p>'
     )
 
-def publish_to_blogger(
-    service,
-    data,
-    hero,
-    pin_title,
-    pin_description,
-    amazon_link,
-    second_pin=None,
-    product_name="",
-):
-    safe_keyword = html.escape(
-        str(data.get("pinterest_keyword", "")),
-        quote=True,
-    )
 
-    safe_description = html.escape(
-        str(pin_description),
-        quote=True,
-    )
-
-    safe_title = html.escape(
-        str(pin_title),
-        quote=True,
-    )
-
-    safe_intro = html.escape(
-        str(data["pinterest_hook_description"])
-    )
-
-    safe_anchor = html.escape(
-        str(
-            data.get("value_anchor")
-            or data.get("quick_verdict_pro", "")
-        )
-    )
-
-    safe_who = html.escape(
-        str(data.get("quick_verdict_who", ""))
-    )
-
-    safe_pro = html.escape(
-        str(data.get("quick_verdict_pro", ""))
-    )
-
-    safe_con = html.escape(
-        str(data.get("quick_verdict_con", ""))
-    )
-
-    safe_link = _escape_url(amazon_link)
-    safe_hero = _escape_url(hero)
-
-    disclosure = (
-        "As an Amazon Associate I earn from qualifying purchases."
-    )
+def publish_to_blogger(service, data, hero, pin_title, pin_desc, link,
+                       second_pin=None, product_name=""):
+    kw = html.escape(str(data.get("pinterest_keyword", "")), quote=True)
+    pin_d = html.escape(pin_desc, quote=True)
+    pin_t = html.escape(pin_title, quote=True)
+    intro = data["pinterest_hook_description"]
+    anchor = data.get("value_anchor") or data.get("quick_verdict_pro", "")
+    who = data.get("quick_verdict_who", "")
+    pro = data.get("quick_verdict_pro", "")
+    con = data.get("quick_verdict_con", "")
+    disclosure = "As an Amazon Associate I earn from qualifying purchases."
 
     hero_block = (
-        '<p style="text-align:center">'
-        f'<a href="{safe_link}" '
-        'rel="nofollow sponsored noopener" target="_blank">'
-        f'<img src="{safe_hero}" alt="{safe_keyword}" '
-        f'title="{safe_title}" width="500" height="750" '
-        'loading="eager" '
-        f'data-pin-media="{safe_hero}" '
-        f'data-pin-title="{safe_title}" '
-        f'data-pin-description="{safe_description}" '
-        'style="width:100%;max-width:500px;height:auto;'
-        'border-radius:12px"/></a></p>'
+        f'<p style="text-align:center">'
+        f'<a href="{link}" rel="nofollow sponsored noopener" target="_blank">'
+        f'<img src="{hero}" alt="{kw}" title="{pin_t}" '
+        f'width="500" height="750" loading="eager" '
+        f'data-pin-media="{hero}" data-pin-title="{pin_t}" '
+        f'data-pin-description="{pin_d}" '
+        f'style="width:100%;max-width:500px;height:auto;border-radius:12px"/>'
+        f'</a></p>'
     )
 
     save_block = ""
-
     if second_pin:
-        safe_second_pin = _escape_url(second_pin)
-
         save_block = (
-            '<div style="text-align:center;margin:28px 0">'
-            '<p style="font-weight:700;font-size:16px;'
-            'margin-bottom:8px">Save this for later</p>'
-            f'<img src="{safe_second_pin}" alt="{safe_keyword}" '
-            f'title="{safe_title}" width="420" height="630" '
-            'loading="lazy" '
-            f'data-pin-media="{safe_second_pin}" '
-            f'data-pin-title="{safe_title}" '
-            f'data-pin-description="{safe_description}" '
-            'style="width:100%;max-width:420px;height:auto;'
-            'border-radius:12px"/></div>'
+            f'<div style="text-align:center;margin:28px 0">'
+            f'<p style="font-weight:700;font-size:16px;margin-bottom:8px">'
+            f'Save this for later</p>'
+            f'<img src="{second_pin}" alt="{kw}" title="{pin_t}" '
+            f'width="420" height="630" loading="lazy" '
+            f'data-pin-media="{second_pin}" data-pin-title="{pin_t}" '
+            f'data-pin-description="{pin_d}" '
+            f'style="width:100%;max-width:420px;height:auto;border-radius:12px"/>'
+            f'</div>'
         )
 
-    part1_html = str(
-        data.get("part1_html", "")
-    )
-
-    part2_html = str(
-        data.get("part2_html", "")
-    )
-
     content = (
-        '<div style="background:#faf7f2;border:1px solid #e6dcc8;'
-        'padding:14px;margin-bottom:16px;border-radius:10px;'
-        'text-align:center">'
-        '<p style="margin:0 0 10px 0;font-size:15px;color:#222">'
-        f'<b>Buying Note:</b> {safe_anchor}</p>'
-        f'<a href="{safe_link}" '
-        'rel="nofollow sponsored noopener" target="_blank" '
-        'style="background:#FF9900;color:#000;padding:12px 28px;'
-        'text-decoration:none;font-weight:bold;border-radius:8px;'
-        'display:inline-block;font-size:16px">'
-        'Check Current Options on Amazon &rarr;</a>'
-        '<p style="margin:8px 0 0 0;font-size:12px;color:#666">'
-        f'{disclosure}</p></div>'
-
+        f'<div style="background:#faf7f2;border:1px solid #e6dcc8;'
+        f'padding:14px;margin-bottom:16px;border-radius:10px;text-align:center">'
+        f'<p style="margin:0 0 10px 0;font-size:15px;color:#222">'
+        f'<b>Smart Upgrade:</b> {anchor}</p>'
+        f'<a href="{link}" rel="nofollow sponsored noopener" target="_blank" '
+        f'style="background:#FF9900;color:#000;padding:12px 28px;'
+        f'text-decoration:none;font-weight:bold;border-radius:8px;'
+        f'display:inline-block;font-size:16px">'
+        f'Check Latest Price on Amazon &rarr;</a>'
+        f'<p style="margin:8px 0 0 0;font-size:12px;color:#666">{disclosure}</p>'
+        f'</div>'
         f'{hero_block}'
-
-        '<p style="font-size:17px;line-height:1.7">'
-        f'{safe_intro}</p>'
-
-        '<div style="background:#faf7f2;border-left:5px solid #c59b27;'
-        'padding:18px;margin:20px 0;border-radius:8px">'
-        '<h3 style="margin-top:0">Quick Verdict</h3>'
-        f'<p><b>May Suit:</b> {safe_who}</p>'
-        '<p style="color:#1b5e20">'
-        f'<b>Positive Point:</b> {safe_pro}</p>'
-        '<p style="color:#8e2424">'
-        f'<b>Worth Knowing:</b> {safe_con}</p></div>'
-
-        f'{part1_html}'
-        f'{_cta(amazon_link, "See Availability &amp; Options on Amazon &rarr;")}'
-        f'{part2_html}'
+        f'<p style="font-size:17px;line-height:1.7">{intro}</p>'
+        f'<div style="background:#faf7f2;border-left:5px solid #c59b27;'
+        f'padding:18px;margin:20px 0;border-radius:8px">'
+        f'<h3 style="margin-top:0">Quick Verdict</h3>'
+        f'<p><b>Best For:</b> {who}</p>'
+        f'<p style="color:#1b5e20"><b>Standout Benefit:</b> {pro}</p>'
+        f'<p style="color:#8e2424"><b>Worth Knowing (Con):</b> {con}</p></div>'
+        f'{data["part1_html"]}'
+        f'{_cta(link, "See Availability &amp; Options on Amazon &rarr;")}'
+        f'{data["part2_html"]}'
         f'{save_block}'
-        f'{_cta(amazon_link, "See It on Amazon", background="#111", foreground="#fff")}'
-
-        '<p style="font-size:11px;color:#777"><i>'
-        'Affiliate Disclosure: As an Amazon Associate, I earn from '
-        'qualifying purchases at no extra cost to you.</i></p>'
+        f'{_cta(link, "See It on Amazon", bg="#111", fg="#fff")}'
+        f'<p style="font-size:11px;color:#777"><i>Affiliate Disclosure: '
+        f'As an Amazon Associate, I earn from qualifying purchases '
+        f'at no extra cost to you.</i></p>'
     )
 
     body = {
@@ -3136,367 +1223,152 @@ def publish_to_blogger(
         "title": pin_title,
         "content": content,
         "labels": [
-            LABELS.get(
-                data["category"],
-                "Luxury-Skincare",
-            ),
+            LABELS.get(data["category"], "Luxury-Skincare"),
             "Luxury Beauty",
             "Amazon Finds",
         ],
     }
-
-    last_error = None
-
+    last = None
     for attempt in range(3):
         try:
-            result = (
+            return (
                 service.posts()
-                .insert(
-                    blogId=BLOG_ID,
-                    body=body,
-                    isDraft=False,
-                )
-                .execute()
+                .insert(blogId=BLOG_ID, body=body, isDraft=False)
+                .execute()["url"]
             )
-
-            return result["url"]
-
-        except Exception as exc:
-            last_error = exc
-
-            log.warning(
-                "Blogger insert failed (%d/3): %s",
-                attempt + 1,
-                str(exc)[:180],
-            )
-
+        except Exception as e:
+            last = e
+            log.warning("blogger insert failed (%d/3): %s", attempt + 1, str(e)[:160])
             time.sleep(8 * (attempt + 1))
+    raise RuntimeError(f"blogger publish failed: {last}")
 
-    raise RuntimeError(
-        f"Blogger publish failed: {last_error}"
-    )
-
-# ======================================================================
-# Pinterest bulk CSV
-# ======================================================================
 
 def append_bulk_rows(rows):
     if not rows:
         return
-
     new_file = not os.path.exists(BULK_FILE)
-
-    with open(
-        BULK_FILE,
-        "a",
-        newline="",
-        encoding="utf-8",
-    ) as bulk_file:
-        writer = csv.writer(bulk_file)
-
+    with open(BULK_FILE, "a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
         if new_file:
-            writer.writerow(
-                [
-                    "Title",
-                    "Media URL",
-                    "Pinterest board",
-                    "Description",
-                    "Link",
-                    "Publish date",
-                    "Keywords",
-                ]
+            w.writerow(
+                ["Title", "Media URL", "Pinterest board", "Description",
+                 "Link", "Publish date", "Keywords"]
             )
+        w.writerows(rows)
 
-        writer.writerows(rows)
 
-# ======================================================================
-# Daily processing
-# ======================================================================
-
+# ----------------------------------------------------------------------
+# التشغيل اليومي
+# ----------------------------------------------------------------------
 def process_row(service, row, today):
-    current_stage = _stage(row["stage"])
-    next_stage = current_stage + 1
+    stage = _stage(row["stage"])
+    nxt = stage + 1
+    pname = str(row["product_name"]).strip()
+    link = str(row["amazon_link"]).strip()
+    pid = product_id(link)
 
-    product_name = str(
-        row["product_name"]
-    ).strip()
+    data = run_council_and_generate_content(pname, nxt, row.get("features", ""))
+    log.info("Council: %s", str(data.get("council_summary", ""))[:160])
+    variants = build_variants(data, data["bg_query"])
 
-    amazon_link = str(
-        row["amazon_link"]
-    ).strip()
+    main_raw, extras_raw = select_product_images(row)
+    cutouts = build_cutouts(main_raw, extras_raw)
+    n_extras = len(cutouts) - 1
+    log.info("Usable extra angles: %d | pin variants: %d", n_extras, len(variants))
 
-    identifier = product_id(amazon_link)
-
-    data = run_council_and_generate_content(
-        product_name,
-        next_stage,
-        row.get("features", ""),
-    )
-
-    log.info(
-        "Council: %s",
-        str(data.get("council_summary", ""))[:180],
-    )
-
-    variants = build_variants(
-        data,
-        data["bg_query"],
-    )
-
-    main_image, extra_images = select_product_images(row)
-
-    cutouts = build_cutouts(
-        main_image,
-        extra_images,
-    )
-
-    extra_count = len(cutouts) - 1
-
-    log.info(
-        "Usable extra angles: %d | pin variants: %d",
-        extra_count,
-        len(variants),
-    )
-
-    seed = zlib.crc32(
-        identifier.encode("utf-8")
-    ) % 97
-
-    raw_domain = ".".join(
-        ["raw", "githubusercontent", "com"]
-    )
-
-    timestamp = datetime.now(
-        timezone.utc
-    ).strftime("%m%d%H%M%S")
-
-    generated_files = []
-    public_urls = []
-
-    for index, variant in enumerate(variants):
-        composition_mode = pick_mode(
-            extra_count,
-            next_stage,
-            index,
-        )
-
-        product_layer = compose_product(
-            cutouts,
-            composition_mode,
-        )
-
-        filename = (
-            f"{PIN_DIR}/{identifier}_s{next_stage}_"
-            f"v{index + 1}_{timestamp}.jpg"
-        )
-
-        log.info(
-            "Variant %d: composition=%s | texture='%s' | overlay='%s'",
-            index + 1,
-            composition_mode,
-            variant["query"],
-            variant["overlay"],
-        )
-
+    seed = zlib.crc32(pid.encode()) % 97
+    domain = ".".join(["raw", "githubusercontent", "com"])
+    stamp = datetime.now(timezone.utc).strftime("%m%d%H%M")
+    files, urls = [], []
+    for k, v in enumerate(variants):
+        mode = pick_mode(n_extras, nxt, k)
+        layer = compose_product(cutouts, mode)
+        fname = f"{PIN_DIR}/{pid}_s{nxt}_v{k+1}_{stamp}.jpg"
+        log.info("  variant %d: layout=%s | bg='%s'", k + 1, mode, v["query"])
         create_pin_image(
-            product_layer=product_layer,
-            overlay_text=variant["overlay"],
-            background_query=variant["query"],
-            output_path=filename,
-            stage=next_stage,
-            variant=index,
-            seed=seed,
-            micro_text=variant.get("micro", ""),
+            layer,
+            v["overlay"],
+            v["query"],
+            fname,
+            nxt,
+            k,
+            seed,
+            micro_text=v.get("micro", ""),
+            eyebrow=v.get("eyebrow", "BEAUTY EDIT"),
+            bullets=v.get("bullets", []),
+            cta_text=v.get("cta", "READ FULL BREAKDOWN"),
         )
-
-        generated_files.append(filename)
-
-        public_urls.append(
-            f"https://{raw_domain}/"
-            f"{GITHUB_REPO}/"
-            f"{GITHUB_BRANCH}/"
-            f"{filename}"
-        )
+        files.append(fname)
+        urls.append(f"https://{domain}/{GITHUB_REPO}/{GITHUB_BRANCH}/{fname}")
 
     if DRY_RUN:
-        log.info(
-            "[DRY_RUN] generated %s and stopped before publishing",
-            generated_files,
-        )
+        log.info("[DRY_RUN] generated %s and stopped", files)
         return None
 
-    pushed = git_push(
-        generated_files,
-        f"Add pin images {identifier} s{next_stage}",
-    )
-
-    if not pushed:
-        raise RuntimeError(
-            "Could not push pin images; skipping Blogger publication"
-        )
-
+    if not git_push(files, f"Add pin images {pid} s{nxt}"):
+        raise RuntimeError("could not push pin images, skipping post")
     time.sleep(4)
 
     post_url = publish_to_blogger(
-        service=service,
-        data=data,
-        hero=public_urls[0],
-        pin_title=variants[0]["title"],
-        pin_description=variants[0]["desc"],
-        amazon_link=amazon_link,
-        second_pin=(
-            public_urls[1]
-            if len(public_urls) > 1
-            else None
-        ),
-        product_name=product_name,
+        service, data, urls[0], variants[0]["title"], variants[0]["desc"],
+        link, second_pin=urls[1] if len(urls) > 1 else None, product_name=pname,
     )
-
     log.info("Published: %s", post_url)
 
-    board = BOARDS.get(
-        data["category"],
-        BOARDS["luxury_skincare"],
-    )
+    board = BOARDS.get(data["category"], BOARDS["luxury_skincare"])
+    rows = []
+    for k in range(1, len(variants)):
+        when = (today + timedelta(days=k)).strftime("%Y-%m-%dT15:00:00")
+        rows.append([
+            variants[k]["title"], urls[k], board, variants[k]["desc"],
+            post_url, when, data.get("pinterest_keyword", ""),
+        ])
+    append_bulk_rows(rows)
+    if rows:
+        git_push([BULK_FILE], "Update pinterest bulk file")
 
-    bulk_rows = []
-
-    for index in range(1, len(variants)):
-        publish_time = (
-            today + timedelta(days=index)
-        ).strftime("%Y-%m-%dT15:00:00")
-
-        bulk_rows.append(
-            [
-                variants[index]["title"],
-                public_urls[index],
-                board,
-                variants[index]["desc"],
-                post_url,
-                publish_time,
-                data.get("pinterest_keyword", ""),
-            ]
-        )
-
-    append_bulk_rows(bulk_rows)
-
-    if bulk_rows:
-        git_push(
-            [BULK_FILE],
-            "Update Pinterest bulk file",
-        )
-
-    save_progress(
-        amazon_link,
-        next_stage,
-        today.strftime("%Y-%m-%d"),
-    )
-
+    save_progress(link, nxt, today.strftime("%Y-%m-%d"))
     return post_url
 
+
 def run_daily_schedule():
-    if not os.path.exists("products.csv"):
-        raise RuntimeError("products.csv was not found")
-
-    service = (
-        None
-        if DRY_RUN
-        else get_blogger_service()
-    )
-
-    dataframe = load_products()
+    service = None if DRY_RUN else get_blogger_service()
+    df = load_products()
     today = datetime.now()
+    count = 0
 
-    completed_count = 0
-
-    for _, row in dataframe.iterrows():
-        if completed_count >= POSTS_PER_DAY:
+    for _, row in df.iterrows():
+        if count >= POSTS_PER_DAY:
             break
-
-        current_stage = _stage(row["stage"])
-
-        if current_stage >= 3:
+        stage = _stage(row["stage"])
+        if stage >= 3:
             continue
-
-        amazon_link = str(
-            row.get("amazon_link", "")
-        ).strip()
-
-        image_url = str(
-            row.get("image_url", "")
-        ).strip()
-
-        if not amazon_link:
+        if not str(row.get("amazon_link", "")).strip():
             continue
-
-        if not image_url:
-            log.warning(
-                "Skipping %s because image_url is empty",
-                row.get("product_name", ""),
-            )
-            continue
-
-        if current_stage > 0:
+        if stage > 0:
             try:
-                last_posted = datetime.strptime(
-                    str(row["last_posted"]).strip(),
-                    "%Y-%m-%d",
-                )
-
-                if (
-                    today - last_posted
-                ).days < DAYS_BETWEEN_STAGES:
+                lp = datetime.strptime(str(row["last_posted"]).strip(), "%Y-%m-%d")
+                if (today - lp).days < DAYS_BETWEEN_STAGES:
                     continue
-
             except Exception:
                 pass
 
         log.info(
             "=== [%d/%d] %s (stage %d -> %d) ===",
-            completed_count + 1,
-            POSTS_PER_DAY,
-            row["product_name"],
-            current_stage,
-            current_stage + 1,
+            count + 1, POSTS_PER_DAY, row["product_name"], stage, stage + 1,
         )
-
         try:
-            process_row(
-                service,
-                row,
-                today,
-            )
+            process_row(service, row, today)
+            count += 1
+            if count < POSTS_PER_DAY and not DRY_RUN:
+                wait = DELAY_MINUTES * 60 + random.randint(0, 120)
+                log.info("waiting %d s before next post", wait)
+                time.sleep(wait)
+        except Exception as e:
+            log.error("product failed (%s): %s", row["product_name"], str(e)[:220])
 
-            completed_count += 1
+    log.info("done. published %d post(s)", count)
 
-            if (
-                completed_count < POSTS_PER_DAY
-                and not DRY_RUN
-                and DELAY_MINUTES > 0
-            ):
-                wait_seconds = (
-                    DELAY_MINUTES * 60
-                    + random.randint(0, 120)
-                )
-
-                log.info(
-                    "Waiting %d seconds before the next post",
-                    wait_seconds,
-                )
-
-                time.sleep(wait_seconds)
-
-        except Exception as exc:
-            log.exception(
-                "Product failed (%s): %s",
-                row.get("product_name", ""),
-                str(exc)[:240],
-            )
-
-    log.info(
-        "Done. Processed %d product(s)",
-        completed_count,
-    )
 
 if __name__ == "__main__":
     run_daily_schedule()
