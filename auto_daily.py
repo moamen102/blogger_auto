@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 auto_daily.py  —  Pinterest -> Blogger -> Amazon affiliate automation
-Editorial Beauty Pin Engine + Pixabay subtle studio textures.
+Editorial Beauty Pin Engine: Cloudflare Workers AI (Flux) + Pixabay fallback.
 Pin spec: 1000x1500 (2:3), RGB JPEG, < 20MB.
 """
 
@@ -14,6 +14,7 @@ import json
 import glob
 import html
 import zlib
+import base64
 import random
 import shutil
 import logging
@@ -46,6 +47,12 @@ log = logging.getLogger("auto_daily")
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "")
+CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "").strip()
+CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "").strip()
+CF_FLUX_MODEL = os.environ.get(
+    "CF_FLUX_MODEL", "@cf/black-forest-labs/flux-2-dev"
+).strip()
+
 BLOG_ID = os.environ.get("BLOG_ID", "890712200072433150")
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "moamen102/blogger_auto")
 GITHUB_BRANCH = os.environ.get("GITHUB_BRANCH", "main")
@@ -427,10 +434,10 @@ def run_council_and_generate_content(product_name, stage, features=""):
         "adds 1 honest minor con to build buyer trust.\n"
         "- [Lazy US Pinterest Shopper]: Writes a scroll-stopping title "
         "(max 85 chars: search phrase + curiosity/benefit hook).\n"
-        "- [Art Director]: Selects a 2-4 word Pixabay neutral studio texture "
-        "query (e.g. 'white marble texture', 'cream linen fabric', "
-        "'beige plaster wall'). NEVER query bright colors, neon, food, "
-        "tables, flowers, watches, people or objects.\n"
+        "- [Art Director]: Selects a 2-4 word neutral studio scene/texture "
+        "query (e.g. 'white marble podium', 'cream linen texture', "
+        "'travertine stone surface'). NEVER query bright neon, food, "
+        "watches, flowers, people or objects.\n"
         "- [Pin Strategist]: Creates exactly "
         f"{PIN_VARIANTS} DIFFERENT pin variants for the same product. Each "
         "variant has:\n"
@@ -449,7 +456,7 @@ def run_council_and_generate_content(product_name, stage, features=""):
         "BREAKDOWN', 'CHECK PROS AND CONS', 'SEE SHADES AND PRICE'),\n"
         "  * pin_title (max 95 chars, starts with the search phrase),\n"
         "  * pin_description (max 450 chars, natural sentences, NO hashtags),\n"
-        "  * bg_query (2-4 words neutral studio texture query).\n"
+        "  * bg_query (2-4 words neutral studio surface/texture query).\n"
         "- [Emma & David - Direct-Response Copywriters]: Write a punchy "
         "blog intro (max 300 chars, NO hashtags), Quick Verdict box, and a "
         "1-line value_anchor.\n"
@@ -747,8 +754,200 @@ def compose_product(cutouts, mode):
 
 
 # ======================================================================
-# PIXABAY: ملمس استوديو هادئ ومُحايد (بلا ألوان فاقعة)
+# 1) CLOUDFLARE WORKERS AI (FLUX) - المحرك الأساسي لخلفيات الاستوديو
+# 2) PIXABAY - البديل الاحتياطي التلقائي عند تعذر Flux
 # ======================================================================
+def _is_clean_backdrop(img):
+    """يتحقق من خلو الخلفية من المنتجات الجاهزة أو الأشخاص أو النصوص أو الفوضى."""
+    prompt = (
+        "Inspect this candidate background for a luxury beauty Pinterest pin. "
+        "Return ONLY JSON: {\"clean\": bool}. "
+        "TRUE if it is an empty studio backdrop, marble/travertine/linen/plaster "
+        "surface, minimal pedestal/podium with soft natural shadows, or calm "
+        "architectural light/shadow without clutter. "
+        "FALSE if it shows ANY cosmetics bottles, tubes, brushes, watches, food, "
+        "drinks, people, faces, hands, text, watermarks, neon colors, or clutter."
+    )
+    try:
+        res = _gen(
+            VISION_MODELS,
+            [prompt, types.Part.from_bytes(data=_jpeg_bytes(img, 384), mime_type="image/jpeg")],
+            tries=1,
+        )
+        return bool(res.get("clean"))
+    except Exception:
+        return True  # لا نرفض الصورة إذا تعثّر Vision مؤقتاً
+
+
+class FluxClient:
+    BASE = "https://api.cloudflare.com/client/v4/accounts"
+
+    def __init__(self, account_id, api_token, primary_model):
+        self.account_id = account_id or ""
+        self.api_token = api_token or ""
+        self.primary_model = primary_model or "@cf/black-forest-labs/flux-2-dev"
+        self.disabled = False  # يتفعّل فقط إذا انتهت الكوتا أو بيانات الدخول غير صالحة
+
+    def available(self):
+        return bool(self.account_id and self.api_token and not self.disabled)
+
+    @staticmethod
+    def _build_prompt(query, category, dark_mode=False):
+        q = re.sub(r"[^A-Za-z0-9 ,\-]", " ", str(query)).strip() or "warm travertine stone"
+        cat_hint = {
+            "luxury_skincare": "serene spa marble vanity ambiance",
+            "hair_devices": "sleek modern architectural dressing studio ambiance",
+            "lip_care": "soft silk and warm stone editorial cosmetic backdrop",
+            "makeup_tools": "minimalist atelier dressing table studio backdrop",
+        }.get(category, "luxury beauty editorial studio backdrop")
+
+        if dark_mode:
+            palette = (
+                "moody dark espresso charcoal and warm bronze studio lighting, "
+                "subtle champagne rim glow, calm uncluttered dark background"
+            )
+        else:
+            palette = (
+                "soft warm ivory cream and beige neutral palette, delicate morning "
+                "window sunlight shadow across clean upper wall"
+            )
+
+        return (
+            f"Photorealistic editorial {cat_hint}, {q}, {palette}, "
+            "subtle empty studio surface in lower middle for product placement, "
+            "clean open negative space at top for typography, soft depth of field, "
+            "8k commercial photography background, strictly empty, no bottles, "
+            "no cosmetic containers, no objects, no hands, no people, no text, no logos."
+        )
+
+    @staticmethod
+    def _cache_path(key_str):
+        return os.path.join(
+            BG_CACHE_DIR,
+            "flux_" + hashlib.md5(key_str.encode()).hexdigest() + ".jpg",
+        )
+
+    def _call_model(self, model, prompt, seed):
+        url = f"{self.BASE}/{self.account_id}/ai/run/{model}"
+        headers = {"Authorization": f"Bearer {self.api_token}"}
+
+        try:
+            if "flux-2" in model:
+                # FLUX.2 على Cloudflare يتطلب multipart/form-data (بدون تحديد Content-Type يدوياً)
+                form_fields = {
+                    "prompt": (None, prompt),
+                    "steps": (None, "20"),
+                    "width": (None, "768"),
+                    "height": (None, "1152"),
+                    "seed": (None, str((seed % 99991) + 1)),
+                }
+                res = requests.post(url, headers=headers, files=form_fields, timeout=120)
+            elif "lucid-origin" in model:
+                res = requests.post(
+                    url,
+                    headers=headers,
+                    json={
+                        "prompt": prompt,
+                        "width": 768,
+                        "height": 1152,
+                        "num_steps": 20,
+                        "seed": (seed % 99991) + 1,
+                    },
+                    timeout=90,
+                )
+            else:
+                # FLUX.1 Schnell يقبل JSON فقط ولا يقبل width/height
+                res = requests.post(
+                    url,
+                    headers=headers,
+                    json={
+                        "prompt": prompt,
+                        "steps": 6,
+                        "seed": (seed % 99991) + 1,
+                    },
+                    timeout=75,
+                )
+        except Exception as e:
+            log.warning("Cloudflare request error (%s): %s", model, str(e)[:140])
+            return None
+
+        if res.status_code in (401, 403):
+            log.error("Cloudflare auth failed (%d) — disabling Flux for this run", res.status_code)
+            self.disabled = True
+            return None
+        if res.status_code == 429:
+            log.warning("Cloudflare rate/neuron limit reached (%d) — falling back", res.status_code)
+            self.disabled = True
+            return None
+        if res.status_code >= 400:
+            log.warning(
+                "Cloudflare %s HTTP %d: %s",
+                model, res.status_code, (res.text or "")[:180],
+            )
+            return None
+
+        ctype = (res.headers.get("content-type") or "").lower()
+        try:
+            if ctype.startswith("image/"):
+                img_bytes = res.content
+            else:
+                payload = res.json()
+                result = payload.get("result") or {}
+                b64 = result.get("image") or payload.get("image")
+                if not b64:
+                    log.warning("Cloudflare %s returned no image field", model)
+                    return None
+                if "," in b64 and b64.startswith("data:"):
+                    b64 = b64.split(",", 1)[1]
+                img_bytes = base64.b64decode(b64)
+
+            img = Image.open(BytesIO(img_bytes))
+            img.load()
+            return img.convert("RGB")
+        except Exception as e:
+            log.warning("Cloudflare decode failed (%s): %s", model, str(e)[:140])
+            return None
+
+    def generate(self, query, category, seed=0, dark_mode=False):
+        if not self.available():
+            return None
+
+        prompt = self._build_prompt(query, category, dark_mode=dark_mode)
+        cache_key = f"{self.primary_model}|{dark_mode}|{seed}|{prompt}"
+        cpath = self._cache_path(cache_key)
+        if os.path.exists(cpath) and os.path.getsize(cpath) > 15000:
+            try:
+                cached = Image.open(cpath).convert("RGB")
+                log.info("  backdrop: Flux cache hit (%s)", "dark" if dark_mode else "light")
+                return ImageOps.fit(cached, (PIN_W, PIN_H), Image.Resampling.LANCZOS).convert("RGBA")
+            except Exception:
+                pass
+
+        models_to_try = []
+        for m in (self.primary_model, "@cf/black-forest-labs/flux-1-schnell"):
+            if m and m not in models_to_try:
+                models_to_try.append(m)
+
+        for model in models_to_try:
+            if self.disabled:
+                break
+            img = self._call_model(model, prompt, seed)
+            if img is None:
+                continue
+            if not _is_clean_backdrop(img):
+                log.info("  Flux %s output had clutter/objects, retrying next model", model)
+                continue
+            fitted = ImageOps.fit(img, (PIN_W, PIN_H), Image.Resampling.LANCZOS)
+            try:
+                fitted.save(cpath, "JPEG", quality=92)
+            except Exception:
+                pass
+            log.info("  backdrop: Flux (%s | %s)", model.split("/")[-1], "dark" if dark_mode else "light")
+            return fitted.convert("RGBA")
+
+        return None
+
+
 class PixabayClient:
     ENDPOINT = "https://pixabay.com/api/"
     MIN_INTERVAL = 0.7
@@ -825,31 +1024,12 @@ class PixabayClient:
             return None
 
 
+FLUX = FluxClient(CF_ACCOUNT_ID, CF_API_TOKEN, CF_FLUX_MODEL)
 PIXABAY = PixabayClient(PIXABAY_API_KEY)
 
 
-def _is_clean_backdrop(img):
-    prompt = (
-        "Inspect this candidate background for a luxury beauty Pinterest pin. "
-        "Return ONLY JSON: {\"clean\": bool}. "
-        "TRUE ONLY if it is a subtle neutral texture (white marble, cream linen, "
-        "soft plaster, neutral stone, minimal paper). FALSE if it is neon, bright "
-        "pink/purple/red, dark mud, or shows ANY food, drinks, watches, pens, "
-        "people, faces, hands, flowers, holiday items, text, or objects."
-    )
-    try:
-        res = _gen(
-            VISION_MODELS,
-            [prompt, types.Part.from_bytes(data=_jpeg_bytes(img, 384), mime_type="image/jpeg")],
-            tries=1,
-        )
-        return bool(res.get("clean"))
-    except Exception:
-        return False
-
-
 def fetch_pixabay_texture(query, offset, seed=0):
-    """يجلب ملمساً ناعماً محايد اللون من Pixabay (بدون ألوان فاقعة)."""
+    """البديل الاحتياطي: يجلب ملمساً ناعماً من Pixabay بألوان حية متزنة وطمس لطيف."""
     attempts = [
         str(query),
         random.Random(seed).choice([
@@ -874,22 +1054,73 @@ def fetch_pixabay_texture(query, offset, seed=0):
             if full is None:
                 continue
             bg = ImageOps.fit(full, (PIN_W, PIN_H), Image.Resampling.LANCZOS)
-            bg = ImageEnhance.Color(bg).enhance(0.18)   # تهدئة الألوان تماماً
-            bg = bg.filter(ImageFilter.GaussianBlur(radius=4.5))
-            log.info("  texture: clean pixabay '%s'", q)
+            # تعديل تشبع الألوان والطمس ليكون أكثر حيوية وأناقة بدلاً من البهتان (0.18 / 4.5)
+            bg = ImageEnhance.Color(bg).enhance(0.55)
+            bg = bg.filter(ImageFilter.GaussianBlur(radius=1.5))
+            log.info("  backdrop: Pixabay fallback '%s'", q)
             return bg.convert("RGBA")
-    log.info("  texture: pure studio palette (no clean pixabay hit)")
+    log.info("  backdrop: pure studio palette (no Flux/Pixabay hit)")
     return None
 
 
-def make_studio_canvas(base_rgb, texture_img, texture_alpha=45, light_rgb=None):
-    """يبني خلفية استوديو فاخرة هادئة مع إضاءة ناعمة ولمسة ملمس عضوي."""
+def fetch_background(query, offset, seed=0, category="luxury_skincare", dark_mode=False):
+    """يحاول توليد خلفية بـ Flux أولاً، وإذا تعطل أو لم يتوفر يرجع تلقائياً لـ Pixabay."""
+    flux_img = FLUX.generate(
+        query=query, category=category, seed=seed + offset, dark_mode=dark_mode
+    )
+    if flux_img is not None:
+        return ("flux", flux_img)
+
+    if FLUX.available():
+        log.info("  Flux failed for query '%s' -> falling back to Pixabay", query)
+    else:
+        log.info("  Flux unavailable/exhausted -> using Pixabay fallback")
+
+    pix_img = fetch_pixabay_texture(query, offset, seed)
+    if pix_img is not None:
+        return ("pixabay", pix_img)
+    return (None, None)
+
+
+def _apply_readability_scrim(canvas, color_rgb, top_h=340, bottom_h=430, max_alpha=185):
+    """تدرج ناعم في الأعلى والأسفل لضمان وضوح الخط على خلفيات Flux الواقعية."""
+    grad = Image.new("L", (1, PIN_H), 0)
+    px = grad.load()
+    for y in range(top_h):
+        ratio = 1.0 - (y / max(top_h, 1))
+        px[0, y] = int(max_alpha * (ratio ** 1.35))
+    start_bot = PIN_H - bottom_h
+    for y in range(start_bot, PIN_H):
+        ratio = (y - start_bot) / max(bottom_h, 1)
+        px[0, y] = int((max_alpha + 25) * (ratio ** 1.25))
+
+    alpha_mask = grad.resize((PIN_W, PIN_H))
+    scrim = Image.new("RGBA", (PIN_W, PIN_H), (*color_rgb, 255))
+    scrim.putalpha(alpha_mask)
+    canvas.alpha_composite(scrim)
+
+
+def make_studio_canvas(base_rgb, bg_pack, texture_alpha=115, flux_alpha=245,
+                       light_rgb=None, scrim_rgb=None):
+    """يبني خلفية الاستوديو: Flux بكامل جماليته + Scrim قراءة، أو Pixabay المحسّنة."""
+    source, bg_img = bg_pack if bg_pack else (None, None)
     canvas = Image.new("RGBA", (PIN_W, PIN_H), (*base_rgb, 255))
-    if texture_img is not None and texture_alpha > 0:
-        tex = texture_img.copy()
-        tex.putalpha(texture_alpha)
-        canvas.alpha_composite(tex)
-    if light_rgb:
+
+    if bg_img is not None:
+        tex = bg_img.copy()
+        if source == "flux":
+            # الحفاظ على وضوح وألوان خلفية Flux دون قتلها بالطمس أو سحب اللون
+            tex_rgb = ImageEnhance.Color(tex.convert("RGB")).enhance(0.92)
+            tex_rgb = ImageEnhance.Contrast(tex_rgb).enhance(0.96)
+            tex = tex_rgb.filter(ImageFilter.GaussianBlur(radius=0.4)).convert("RGBA")
+            tex.putalpha(flux_alpha)
+            canvas.alpha_composite(tex)
+            _apply_readability_scrim(canvas, scrim_rgb or base_rgb)
+        else:
+            tex.putalpha(texture_alpha)
+            canvas.alpha_composite(tex)
+
+    if light_rgb and source != "flux":
         glow = Image.new("L", (PIN_W, PIN_H), 0)
         gd = ImageDraw.Draw(glow)
         gd.ellipse([120, 260, 880, 1080], fill=135)
@@ -943,21 +1174,29 @@ def _draw_check_badge(draw, cx, cy, r, bg_color, check_color=(255, 255, 255)):
 
 
 def _ground_shadow(canvas, prod_img, px, py):
+    """ظل محيطي ناعم + ظل تلامس واقعي (Contact Shadow) تحت قاعدة المنتج."""
     soft = Image.new("RGBA", (PIN_W, PIN_H), (0, 0, 0, 0))
-    silhouette = Image.new("RGBA", prod_img.size, (0, 0, 0, 85))
-    soft.paste(silhouette, (px + 6, py + 14), mask=prod_img.split()[3])
-    soft = soft.filter(ImageFilter.GaussianBlur(22))
+    silhouette = Image.new("RGBA", prod_img.size, (0, 0, 0, 78))
+    soft.paste(silhouette, (px + 8, py + 16), mask=prod_img.split()[3])
+    soft = soft.filter(ImageFilter.GaussianBlur(24))
 
-    ellipse = Image.new("RGBA", (PIN_W, PIN_H), (0, 0, 0, 0))
-    ed = ImageDraw.Draw(ellipse)
+    ambient = Image.new("RGBA", (PIN_W, PIN_H), (0, 0, 0, 0))
+    ad = ImageDraw.Draw(ambient)
     cx = px + prod_img.width // 2
     cy = py + prod_img.height - 2
     rw = int(prod_img.width * 0.42)
-    ed.ellipse([cx - rw, cy - 18, cx + rw, cy + 18], fill=(0, 0, 0, 85))
-    ellipse = ellipse.filter(ImageFilter.GaussianBlur(18))
+    ad.ellipse([cx - rw, cy - 18, cx + rw, cy + 18], fill=(0, 0, 0, 72))
+    ambient = ambient.filter(ImageFilter.GaussianBlur(18))
 
-    canvas.alpha_composite(ellipse)
+    contact = Image.new("RGBA", (PIN_W, PIN_H), (0, 0, 0, 0))
+    cd = ImageDraw.Draw(contact)
+    cw = max(24, int(prod_img.width * 0.28))
+    cd.ellipse([cx - cw, cy - 6, cx + cw, cy + 7], fill=(0, 0, 0, 125))
+    contact = contact.filter(ImageFilter.GaussianBlur(6))
+
+    canvas.alpha_composite(ambient)
     canvas.alpha_composite(soft)
+    canvas.alpha_composite(contact)
 
 
 def _fit_inline_strip(draw, items, max_w, start_size=24, min_size=17):
@@ -981,25 +1220,33 @@ def _finalize(canvas, output_path):
 
 
 # ---------------------- القالب 1: القوس المعماري الفاخر ----------------------
-def _tpl_arch_editorial(texture, v, prod_layer):
+def _tpl_arch_editorial(bg_pack, v, prod_layer):
     ivory = (246, 241, 234)
     arch_fill = (236, 227, 214)
     espresso = (32, 26, 24)
     bronze = (154, 114, 76)
     gold_line = (208, 184, 152)
+    source = bg_pack[0] if bg_pack else None
 
-    canvas = make_studio_canvas(ivory, texture, texture_alpha=36, light_rgb=(255, 252, 248))
+    canvas = make_studio_canvas(
+        ivory, bg_pack, texture_alpha=110, flux_alpha=245,
+        light_rgb=(255, 252, 248), scrim_rgb=ivory,
+    )
     draw = ImageDraw.Draw(canvas)
 
     draw.rectangle([0, 0, PIN_W, 8], fill=bronze)
     _draw_tracked(draw, PIN_W // 2, 70, v["eyebrow"], get_font(22, "body"), bronze, spacing=5)
     _draw_headline(draw, v["overlay"], 108, 292, 840, espresso, max_lines=2, start=60, min_size=34)
 
-    # قوس معماري ناعم في الوسط يحتضن المنتج
-    draw.pieslice([110, 325, 890, 1105], 180, 360, fill=arch_fill)
-    draw.rectangle([110, 715, 890, 1170], fill=arch_fill)
-    draw.arc([110, 325, 890, 1105], 180, 360, fill=gold_line, width=2)
-    draw.line([(110, 715), (110, 1170), (890, 1170), (890, 715)], fill=gold_line, width=2)
+    # مع خلفية Flux الواقعية نجعل القوس إطاراً معمارياً شفافاً لا يحجب المنصة
+    if source == "flux":
+        draw.arc([110, 325, 890, 1105], 180, 360, fill=gold_line, width=3)
+        draw.line([(110, 715), (110, 1170), (890, 1170), (890, 715)], fill=gold_line, width=3)
+    else:
+        draw.pieslice([110, 325, 890, 1105], 180, 360, fill=arch_fill)
+        draw.rectangle([110, 715, 890, 1170], fill=arch_fill)
+        draw.arc([110, 325, 890, 1105], 180, 360, fill=gold_line, width=2)
+        draw.line([(110, 715), (110, 1170), (890, 1170), (890, 715)], fill=gold_line, width=2)
 
     prod = ImageOps.contain(prod_layer, (600, 610), Image.Resampling.LANCZOS)
     px = (PIN_W - prod.width) // 2
@@ -1010,22 +1257,25 @@ def _tpl_arch_editorial(texture, v, prod_layer):
     draw = ImageDraw.Draw(canvas)
     draw.line([(230, 1068), (770, 1068)], fill=(212, 194, 170), width=2)
     strip_txt, strip_f = _fit_inline_strip(draw, v["bullets"], 720, start_size=23, min_size=17)
-    draw.text((PIN_W // 2, 1118), strip_txt, font=strip_f, fill=(72, 58, 48), anchor="mm")
+    draw.text((PIN_W // 2, 1118), strip_txt, font=strip_f, fill=(52, 40, 34), anchor="mm")
 
-    # زر فاخر متزن الحجم
     draw.rounded_rectangle([200, 1242, 800, 1340], radius=10, fill=espresso)
     _draw_tracked(draw, PIN_W // 2, 1291, v["cta"], get_font(24, "body"), ivory, spacing=4)
     return canvas
 
 
 # ---------------------- القالب 2: قائمة المزايا الجانبية ----------------------
-def _tpl_feature_checklist(texture, v, prod_layer):
+def _tpl_feature_checklist(bg_pack, v, prod_layer):
     blush = (247, 242, 238)
     charcoal = (30, 24, 24)
     rose_bronze = (158, 106, 88)
     divider = (224, 212, 202)
+    source = bg_pack[0] if bg_pack else None
 
-    canvas = make_studio_canvas(blush, texture, texture_alpha=32, light_rgb=(255, 250, 248))
+    canvas = make_studio_canvas(
+        blush, bg_pack, texture_alpha=105, flux_alpha=240,
+        light_rgb=(255, 250, 248), scrim_rgb=blush,
+    )
     draw = ImageDraw.Draw(canvas)
 
     draw.rectangle([0, 0, PIN_W, 8], fill=rose_bronze)
@@ -1033,15 +1283,26 @@ def _tpl_feature_checklist(texture, v, prod_layer):
     _draw_headline(draw, v["overlay"], 108, 290, 860, charcoal, max_lines=2, start=60, min_size=34)
     draw.line([(72, 316), (928, 316)], fill=divider, width=2)
 
-    # اليسار: بطاقة المنتج النظيفة
+    # اليسار: بطاقة المنتج النظيفة (شفافة جزئياً مع Flux لتندمج مع الجو العام)
     sh = Image.new("RGBA", (PIN_W, PIN_H), (0, 0, 0, 0))
     sd = ImageDraw.Draw(sh)
-    sd.rounded_rectangle([64, 366, 512, 1146], radius=22, fill=(0, 0, 0, 38))
+    sd.rounded_rectangle([64, 366, 512, 1146], radius=22, fill=(0, 0, 0, 42))
     canvas.alpha_composite(sh.filter(ImageFilter.GaussianBlur(18)))
 
-    draw = ImageDraw.Draw(canvas)
-    draw.rounded_rectangle([64, 358, 512, 1138], radius=22,
-                           fill=(255, 255, 255), outline=divider, width=2)
+    card_bg = (255, 255, 255, 215) if source == "flux" else (255, 255, 255, 255)
+    card_layer = Image.new("RGBA", (PIN_W, PIN_H), (0, 0, 0, 0))
+    cd = ImageDraw.Draw(card_layer)
+    cd.rounded_rectangle([64, 358, 512, 1138], radius=22,
+                         fill=card_bg, outline=divider, width=2)
+    canvas.alpha_composite(card_layer)
+
+    # لوحة ناعمة خلف عمود النصوص عند استخدام خلفية Flux لضمان التباين
+    if source == "flux":
+        panel = Image.new("RGBA", (PIN_W, PIN_H), (0, 0, 0, 0))
+        pd_draw = ImageDraw.Draw(panel)
+        pd_draw.rounded_rectangle([534, 358, 944, 1138], radius=22, fill=(250, 246, 242, 215))
+        canvas.alpha_composite(panel)
+
     prod = ImageOps.contain(prod_layer, (370, 660), Image.Resampling.LANCZOS)
     px = 64 + (448 - prod.width) // 2
     py = 390 + (710 - prod.height) // 2
@@ -1050,23 +1311,23 @@ def _tpl_feature_checklist(texture, v, prod_layer):
 
     # اليمين: 3 نقاط فائدة بعلامات صح أنيقة
     draw = ImageDraw.Draw(canvas)
-    draw.text((552, 412), "KEY HIGHLIGHTS", font=get_font(21, "body"),
+    draw.text((556, 412), "KEY HIGHLIGHTS", font=get_font(21, "body"),
               fill=rose_bronze, anchor="lm")
-    draw.line([(552, 440), (740, 440)], fill=rose_bronze, width=2)
+    draw.line([(556, 440), (744, 440)], fill=rose_bronze, width=2)
 
     row_ys = [530, 745, 960]
     for idx, bullet in enumerate(v["bullets"][:3]):
         ry = row_ys[idx]
-        _draw_check_badge(draw, 574, ry, 18, rose_bronze)
+        _draw_check_badge(draw, 578, ry, 18, rose_bronze)
         b_lines, bf, blh = wrap_fit(
-            draw, bullet, max_w=322, max_lines=2, start=28, min_size=20,
+            draw, bullet, max_w=318, max_lines=2, start=28, min_size=20,
             kind="body", max_h=88, line_mult=1.22,
         )
         start_y = ry - (blh * (len(b_lines) - 1)) // 2
         for li, line in enumerate(b_lines):
-            draw.text((610, start_y + li * blh), line, font=bf, fill=charcoal, anchor="lm")
+            draw.text((614, start_y + li * blh), line, font=bf, fill=charcoal, anchor="lm")
         if idx < 2:
-            draw.line([(552, ry + 105), (928, ry + 105)], fill=divider, width=1)
+            draw.line([(556, ry + 105), (924, ry + 105)], fill=divider, width=1)
 
     draw.rounded_rectangle([72, 1242, 928, 1340], radius=10, fill=charcoal)
     _draw_tracked(draw, PIN_W // 2, 1291, v["cta"], get_font(25, "body"), blush, spacing=4)
@@ -1074,12 +1335,15 @@ def _tpl_feature_checklist(texture, v, prod_layer):
 
 
 # ---------------------- القالب 3: الاستوديو الداكن الفاخر ----------------------
-def _tpl_studio_luxury(texture, v, prod_layer):
+def _tpl_studio_luxury(bg_pack, v, prod_layer):
     espresso = (28, 22, 22)
     champagne = (224, 188, 128)
     cream = (248, 243, 236)
 
-    canvas = make_studio_canvas(espresso, texture, texture_alpha=24, light_rgb=(88, 66, 52))
+    canvas = make_studio_canvas(
+        espresso, bg_pack, texture_alpha=68, flux_alpha=235,
+        light_rgb=(88, 66, 52), scrim_rgb=espresso,
+    )
     draw = ImageDraw.Draw(canvas)
 
     draw.rectangle([34, 34, PIN_W - 34, PIN_H - 34], outline=(165, 136, 92), width=2)
@@ -1093,9 +1357,9 @@ def _tpl_studio_luxury(texture, v, prod_layer):
     canvas.alpha_composite(prod, (px, py))
 
     draw = ImageDraw.Draw(canvas)
-    draw.line([(200, 1068), (800, 1068)], fill=(96, 78, 56), width=2)
+    draw.line([(200, 1068), (800, 1068)], fill=(126, 102, 74), width=2)
     strip_txt, strip_f = _fit_inline_strip(draw, v["bullets"], 820, start_size=24, min_size=18)
-    draw.text((PIN_W // 2, 1118), strip_txt, font=strip_f, fill=(234, 222, 206), anchor="mm")
+    draw.text((PIN_W // 2, 1118), strip_txt, font=strip_f, fill=(238, 228, 214), anchor="mm")
 
     draw.rounded_rectangle([200, 1242, 800, 1340], radius=10, fill=champagne)
     _draw_tracked(draw, PIN_W // 2, 1291, v["cta"], get_font(24, "body"), espresso, spacing=4)
@@ -1109,21 +1373,29 @@ def create_pin_image(
     prod_layer, overlay_text, bg_query, output_path,
     stage, variant=0, seed=0, micro_text="",
     eyebrow="BEAUTY EDIT", bullets=None, cta_text="READ FULL BREAKDOWN",
+    category="luxury_skincare",
 ):
-    """ينتج بن 1000x1500 تحريرياً متناسقاً مع تنوع تلقائي بين القوالب الثلاثة."""
-    texture = fetch_pixabay_texture(bg_query, seed + (stage - 1) + variant, seed)
+    """ينتج بن 1000x1500 تحريرياً متناسقاً بخلفية Flux أو Pixabay احتياطياً."""
+    idx = (seed + stage - 1 + variant) % len(TEMPLATES)
+    dark_mode = idx == 2  # القالب الثالث داكن فينتج له Flux خلفية استوديو داكنة
+    bg_pack = fetch_background(
+        bg_query,
+        seed + (stage - 1) + variant,
+        seed=seed,
+        category=category,
+        dark_mode=dark_mode,
+    )
     v = {
         "eyebrow": eyebrow,
         "overlay": overlay_text,
         "bullets": _clean_bullets(bullets, micro_text),
         "cta": cta_text,
     }
-    idx = (seed + stage - 1 + variant) % len(TEMPLATES)
-    canvas = TEMPLATES[idx](texture, v, prod_layer)
+    canvas = TEMPLATES[idx](bg_pack, v, prod_layer)
 
     if SITE_TAG:
         d = ImageDraw.Draw(canvas)
-        tag_color = (180, 155, 120) if idx == 2 else (130, 112, 98)
+        tag_color = (188, 162, 126) if dark_mode else (118, 98, 86)
         _draw_tracked(d, PIN_W // 2, 1412, SITE_TAG, get_font(19, "body"), tag_color, spacing=4)
 
     _finalize(canvas, output_path)
@@ -1297,6 +1569,7 @@ def process_row(service, row, today):
             eyebrow=v.get("eyebrow", "BEAUTY EDIT"),
             bullets=v.get("bullets", []),
             cta_text=v.get("cta", "READ FULL BREAKDOWN"),
+            category=data["category"],
         )
         files.append(fname)
         urls.append(f"https://{domain}/{GITHUB_REPO}/{GITHUB_BRANCH}/{fname}")
@@ -1323,6 +1596,8 @@ def process_row(service, row, today):
             variants[k]["title"], urls[k], board, variants[k]["desc"],
             post_url, when, data.get("pinterest_keyword", ""),
         ])
+    if PIN_VARIANTS == 1:
+        log.info("PIN_VARIANTS=1: no extra variants queued in %s", BULK_FILE)
     append_bulk_rows(rows)
     if rows:
         git_push([BULK_FILE], "Update pinterest bulk file")
